@@ -116,6 +116,8 @@ def read(link, query, fixture=None):
             state = "mismatch"
         if state == "ok":
             outcome["doc"] = page.evaluate(RESULTS)
+            if outcome["doc"]:
+                outcome["layout"] = outcome["doc"].pop("diag", {})
         if outcome["state"] not in GATES:
             outcome["state"] = state
 

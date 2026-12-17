@@ -34,6 +34,10 @@ def test_rendered_results():
                  <a href="https://www.google.com/url?x=0">Threads · item_c<h3>Example</h3></a>
                  <a href="https://www.google.com/url?x=1">Threads<h3>Example (@item_d)</h3></a>
                  <a href="https://www.google.com/url?x=2">Threads<h3>Example</h3></a>
+                 <div><a href="https://www.google.com/search?q=word#1"><h3>Example (@item_f)</h3></a><div>Threads</div></div>
+                 <div class="MjjYud"><a href="https://www.google.com/search?q=word#2"><h3>Example</h3></a><div>Threads · item_g</div></div>
+                 <div><a href="https://www.google.com/search?q=word#3">Unrelated<h3>Example (@ignored)</h3></a></div>
+                 <div><a data-url="{url("item_h")}" href="https://www.google.com/search?q=word#4">Threads<h3>Example</h3></a></div>
                  <a href="https://example.invalid">Threads · decoy<h3>Other</h3></a>
                  <div class="MjjYud">Threads · unrelated<a href="https://www.google.com/url?x=3">Threads<h3>Example (@other)</h3></a></div>
                  <div class="tF2Cxc">Threads · item_e<a href="https://www.google.com/url?x=4"><h3>Example</h3></a></div>
@@ -42,7 +46,16 @@ def test_rendered_results():
 
             client._listing = mock_open
             first = client.search("word", 1)
-            assert first.owners == ["item.a", "item_b", "item_c", "item_d", "item_e"]
+            assert first.owners == [
+                "item.a",
+                "item_b",
+                "item_c",
+                "item_d",
+                "item_f",
+                "item_g",
+                "item_h",
+                "item_e",
+            ]
             assert first.unresolved == 2 and first.more
             assert client.search("word", 2).state == "empty"
             assert client.search("word", 2).state == "repeat"
@@ -69,6 +82,6 @@ def test_isolated_reader():
         assert out["http"] == status
         assert out["documents"] == 1
         if state == "ok":
-            assert out["doc"]["rows"] == [dict(user=None, href=url("item.a"))]
+            assert out["doc"]["rows"] == [dict(user="item.a", href=url("item.a"))]
         else:
             assert "doc" not in out

@@ -82,28 +82,70 @@ def follower(text):
 
 
 RESULTS = r"""() => {
- const root=document.querySelector('#search,#rso,[role="main"]')
- if(!root)return /did not match any documents|일치하는 검색결과가 없습니다/i.test(document.body.innerText)?{rows:[],next:null,empty:true}:null
+ const root=document.querySelector('#search')||document.querySelector('#rso')||document.querySelector('[role="main"]')
+ const empty=/did not match any documents|일치하는 검색결과가 없습니다|검색어와 일치하는 검색결과를 찾을 수 없/i.test(document.body.innerText)
+ if(!root)return empty?{rows:[],next:null,empty:true}:null
  const shown=e=>e.getClientRects().length&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
- const rows=[]
- for(const h of root.querySelectorAll('h3')){
+ const clean=s=>(s||'').normalize('NFKC').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,'').trim()
+ const headings=[...root.querySelectorAll('h3')].filter(shown)
+ const diag={visible:headings.length,ads:0,noAnchor:0,direct:0,redirect:0,otherGoogle:0,outside:0,attributed:0,conflicts:0,unresolved:0,unbranded:0}
+ const rows=[], used=new Set()
+ const isTarget=u=>u?.protocol==='https:' && /^(www\.)?threads\.(com|net)$/.test(u.hostname)
+ const isGoogle=u=>u?.protocol==='https:' && /^(www\.)?google\.com$/.test(u.hostname)
+ const parsed=s=>{try{return new URL(s,location.href)}catch{return null}}
+ for(const h of headings){
     const a=h.closest('a[href]')||h.querySelector('a[href]')
-    if(!a||!shown(h)||a.closest('#tads,#bottomads,[data-text-ad]'))continue
-    const direct=/^(www\.)?threads\.(com|net)$/.test(a.hostname)
-    const redirect=/^(www\.)?google\.com$/.test(a.hostname)&&a.pathname==='/url'
-    if(a.protocol!=='https:'||(!direct&&!redirect))continue
-    // A shared parent or grid can contain several unrelated authors.
-    const box=a.closest('.tF2Cxc,.MjjYud,[data-snhf],[data-hveid]')||a.parentElement
-    const isolated=box&&box!==root&&box.querySelectorAll('h3').length===1&&box.contains(h)
-    const info=isolated?box.innerText:a.innerText
-    const identity=h.innerText.match(/\(@([a-zA-Z0-9_\.]{1,30})\)/)
-    const brand=info.match(/Threads\s*[·•]\s*@?([a-zA-Z0-9_\.]{1,30})(?=\s|$)/i)
-    const printed=info.match(/threads\.(?:com|net)\/(?:@|%40)([a-zA-Z0-9_\.]{1,30})(?=[/\s]|$)/i)
-    const labels=new Set([brand?.[1],identity?.[1],printed?.[1]].filter(Boolean).map(x=>x.toLowerCase()))
-    rows.push({href:a.href,user:labels.size===1?[...labels][0]:null})
+    if(!a){diag.noAnchor++;continue}
+    if(used.has(a))continue
+    used.add(a)
+    if(a.closest('#tads,#bottomads,[data-text-ad]')){diag.ads++;continue}
+    const link=parsed(a.href)
+    if(isTarget(link))diag.direct++
+    else if(isGoogle(link))link.pathname==='/url'?diag.redirect++:diag.otherGoogle++
+    else {diag.outside++;continue}
+    // Never infer identity from a neighbouring result or from free-form snippets.
+    let box=a
+    for(let p=a.parentElement,n=0;p&&p!==root&&n<6;p=p.parentElement,n++){
+        if(p.querySelectorAll('h3').length!==1)break
+        box=p
+        if(p.matches('.MjjYud,.tF2Cxc,[data-snhf]'))break
+    }
+    const title=clean(h.innerText)
+    const visible=clean(box.innerText)
+    const heading=clean(a.innerText)
+    const source=clean(heading+'\n'+visible)
+    const branded=/\bthreads(?:\.(?:com|net))?\b|스레드|쓰레드/i.test(source)
+    const candidates=[link]
+    for(const key of ['data-url','data-href','data-amp-cur','data-original-url']){
+        const v=a.getAttribute(key)
+        if(v)candidates.push(parsed(v))
+    }
+    if(isGoogle(link)&&link.pathname==='/url'){
+        for(const key of ['url','q']){
+            const v=link.searchParams.get(key)
+            if(v)candidates.push(parsed(v))
+        }
+    }
+    const targets=candidates.filter(isTarget)
+    const direct=targets.filter(u=>/^\/(?:@|%40)[a-zA-Z0-9_.]{1,30}(?:\/post\/[a-zA-Z0-9_-]+)?\/?$/.test(u.pathname))
+    if(!targets.length&&!branded&&link.pathname!=='/url'){diag.unbranded++;continue}
+    const labels=new Set()
+    const add=s=>{if(s)labels.add(s.toLowerCase())}
+    direct.forEach(u=>add(decodeURIComponent(u.pathname).split('/')[1].slice(1)))
+    if(branded){
+        add(title.match(/\(@([a-zA-Z0-9_.]{1,30})\)\s*$/)?.[1])
+        const tag=/(?:\bthreads|스레드|쓰레드)\s*[·•∙⋅‧・]\s*@?([a-zA-Z0-9_.]{1,30})(?=\s|$|[·•])/ig
+        for(const m of source.matchAll(tag))add(m[1])
+        const cite=clean([...box.querySelectorAll('cite')].filter(shown).map(el=>el.innerText).join('\n'))
+        for(const m of (heading+'\n'+cite).matchAll(/threads\.(?:com|net)\s*(?:\/|›)\s*(?:@|%40)([a-zA-Z0-9_.]{1,30})(?=[/\s›]|$)/ig))add(m[1])
+    }
+    if(labels.size>1){diag.conflicts++;rows.push({href:'',user:null});continue}
+    if(labels.size)diag.attributed++
+    else diag.unresolved++
+    rows.push({href:direct.length?direct[0].origin+direct[0].pathname:'',user:[...labels][0]||null})
  }
- const next=[...document.querySelectorAll('a[href]')].find(a=>shown(a)&&(a.id=='pnnext'||a.rel=='next'||/^(next|next page|다음|다음 페이지)$/i.test((a.getAttribute('aria-label')||a.innerText||'').trim())))
- return {rows,next:next?.href,empty:/did not match any documents|일치하는 검색결과가 없습니다/i.test(document.body.innerText)}
+ const next=[...document.querySelectorAll('a[href]')].find(a=>shown(a)&&(a.id==='pnnext'||a.rel==='next'||/^(next|next page|다음|다음 페이지)$/i.test(clean(a.getAttribute('aria-label')||a.innerText))))
+ return {rows,next:next?.href,empty,diag}
 }"""
 
 
@@ -216,7 +258,17 @@ class Browser:
             {
                 k: v
                 for k, v in result.items()
-                if k in ("version", "state", "requests", "responses", "documents", "http", "reason")
+                if k
+                in (
+                    "version",
+                    "state",
+                    "requests",
+                    "responses",
+                    "documents",
+                    "http",
+                    "reason",
+                    "layout",
+                )
             }
         )
         state = result["state"]
