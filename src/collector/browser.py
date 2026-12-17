@@ -237,7 +237,7 @@ class Browser:
         if not link or link in self.visited:
             return Page(state="repeat")
         self.visited.add(link)
-        state, doc = self._listing(link, query)
+        state, doc = self._listing(link, query=query)
         if state != "ok":
             return Page(state=state)
         if not doc:

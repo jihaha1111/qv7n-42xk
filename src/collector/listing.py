@@ -99,6 +99,8 @@ def read(link, query, fixture=None):
         outcome["ready"] = True
 
     def observe(page):
+        if fixture is not None:
+            outcome["observer"] = True
         if not outcome.get("ready") or outcome["state"] in GATES:
             return
         if fixture is None:
@@ -137,6 +139,8 @@ def read(link, query, fixture=None):
     except Exception as exc:
         if outcome["state"] not in GATES:
             outcome.update(state="reader_error", reason=type(exc).__name__)
+            if fixture is not None:
+                outcome["diagnostic"] = str(exc).splitlines()[0][:300] if str(exc) else "no detail"
     if outcome["state"] == "starting":
         outcome.update(state="reader_error", reason="missing_callback")
     if outcome["state"] != "ok":

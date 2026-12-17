@@ -64,7 +64,7 @@ def test_isolated_reader():
         (200, '<form id="captcha-form">check</form>', "challenge"),
     ]:
         out = invoke(link, query, fixture={"html": html, "status": status})
-        assert out["state"] == state, out
+        assert out["state"] == state, str(out)
         assert out["version"] == "0.4.9"
         assert out["http"] == status
         assert out["documents"] == 1
