@@ -16,6 +16,7 @@ from .browser import Browser, require_hosted
 from .discovery import explore
 from .envelope import publish
 from .model import handle, url
+from .state import seed, snapshot
 
 
 def inspect_one(row):
@@ -38,7 +39,7 @@ def inspect_one(row):
     }
 
 
-def check(config, client, mode):
+def check(config, client, mode, save=None):
     if mode == "views":
         items = config["urls"]
         if not 1 <= len(items) <= 50:
@@ -48,15 +49,29 @@ def check(config, client, mode):
         owner = handle(config["owner"])
         row = client.load(owner)
         out = {"profile": inspect_one(row)}
+        limit = 4
         if mode == "profile":
-            return out
-        items = [url(owner, p["code"]) for p in row.get("posts", []) if p["kind"] == "original"][:4]
+            out["snapshot"] = snapshot(row)
+            limit = config.get("measure", 0)
+            if type(limit) is not int or not 0 <= limit <= 50:
+                raise ValueError("invalid limit")
+        items = [url(owner, p["code"]) for p in row.get("posts", []) if p["kind"] == "original"][
+            :limit
+        ]
     if not items:
         return out
     with tempfile.TemporaryDirectory() as tmp, journal(Path(tmp) / "state") as db:
-        r = collect(items, client.read, db)
+        seed(db, config.get("previous", []), items)
+        checkpoint = None
+        if save and mode in ("views", "profile"):
+
+            def checkpoint(rows):
+                save(dict(out, readings=rows))
+
+            checkpoint([])
+        r = collect(items, client.read, db, on_row=checkpoint)
         out.update(metrics=r.summary(), status=dict(Counter(x["status"] for x in r.rows)))
-        if mode == "views":
+        if mode in ("views", "profile"):
             out["readings"] = r.rows
         else:
             lookup = {p["code"]: p for p in row.get("posts", [])}
@@ -98,13 +113,14 @@ def execute(config, mode, save):
                     documents=client.documents,
                     responses=client.responses,
                     halt=client.halt,
+                    failures=client.failures,
                 )
             )
 
         if mode == "discovery":
             result = explore(config, client.search, client.load, record)
         else:
-            result = check(config, client, mode)
+            result = check(config, client, mode, record)
         record(result, True)
 
 

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .discovery import GATES
 from .model import integer, target, url
 
 CAP = 20
@@ -84,7 +85,9 @@ class Report:
         }
 
 
-def collect(items, fetch: Callable, db, *, parallel=1, ttl=1800, retry=0, clock=time.time):
+def collect(
+    items, fetch: Callable, db, *, parallel=1, ttl=1800, retry=0, clock=time.time, on_row=None
+):
     """Retry transient failures only. All live sessions run sequentially."""
     workers(parallel)
     if ttl < 0 or retry not in (0, 1):
@@ -104,7 +107,7 @@ def collect(items, fetch: Callable, db, *, parallel=1, ttl=1800, retry=0, clock=
             todo.append((key, 0))
 
     def accept(key, r, attempt):
-        if r.get("status") in ("blocked", "login", "rate_limited", "consent", "challenge"):
+        if r.get("status") in GATES:
             report.stop = r["status"]
         if r.get("status") == "transient" and attempt < retry and not report.stop:
             todo.append((key, attempt + 1))
@@ -139,6 +142,8 @@ def collect(items, fetch: Callable, db, *, parallel=1, ttl=1800, retry=0, clock=
                     "INSERT OR REPLACE INTO readings VALUES(?,?,?)", (key, ts, json.dumps(value))
                 )
         known[key] = value
+        if on_row:
+            on_row([known[k] for k in urls if k in known])
 
     def run(key):
         try:
@@ -170,5 +175,10 @@ def collect(items, fetch: Callable, db, *, parallel=1, ttl=1800, retry=0, clock=
                 for future in wait(pending, return_when=FIRST_COMPLETED).done:
                     key, attempt = pending.pop(future)
                     accept(key, future.result(), attempt)
-    report.rows = [known.get(k, {"status": "not_attempted", "url": k}) for k in urls]
+    report.rows = [
+        known.get(
+            k, {"status": "not_attempted", "url": k, "user": target(k)[0], "code": target(k)[1]}
+        )
+        for k in urls
+    ]
     return report

@@ -188,6 +188,6 @@ def test_write_limits_and_multibyte():
         return [len(b["rows"]) for b in sample_batches(p, [], 100)[1:]]
 
     assert pack(325, 2) == [320, 5]
-    assert pack(3, 14000) == [2, 1]
+    assert pack(7, 4600) == [6, 1]
     with pytest.raises(ValueError):
         pack(1, 30000)

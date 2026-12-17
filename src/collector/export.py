@@ -58,6 +58,8 @@ def sample_batches(profile, metrics, ts):
             for k in ("user", "code", "text", "at", "likes", "quotes", "replies", "reposts")
             if k in p
         }
+        if "text" in row and len(row["text"].encode("utf-16-le")) > 10000:
+            raise ValueError("text length")
         if p.get("attachments", 0) > 0:
             row["attachmentCount"] = min(20, p["attachments"])
         if not row.get("text") and not any(

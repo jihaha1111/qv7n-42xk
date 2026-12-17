@@ -83,7 +83,7 @@ def follower(text):
 
 RESULTS = r"""() => {
  const root=document.querySelector('#search,#rso,[role="main"]')
- if(!root)return null
+ if(!root)return /did not match any documents|일치하는 검색결과가 없습니다/i.test(document.body.innerText)?{rows:[],next:null,empty:true}:null
  const shown=e=>e.getClientRects().length&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
  const rows=[]
  for(const h of root.querySelectorAll('h3')){
@@ -92,9 +92,10 @@ RESULTS = r"""() => {
     const box=a.closest('.tF2Cxc,.MjjYud,[data-snhf],[data-hveid]')||a.parentElement
     const info=a.innerText+' '+(box?.innerText||'')
     if(!/threads\b/i.test(info)&&!/(^|\.)threads\.(com|net)$/.test(a.hostname))continue
-    const identity=info.match(/\(@([a-zA-Z0-9_\.]{1,30})\)/)
+    const identity=h.innerText.match(/\(@([a-zA-Z0-9_\.]{1,30})\)/)
     const brand=info.match(/Threads\s*[·•]\s*@?([a-zA-Z0-9_\.]{1,30})(?=\s|$)/i)
-    rows.push({href:a.href,user:identity?.[1]||brand?.[1]||null})
+    const printed=info.match(/threads\.(?:com|net)\/(?:@|%40)([a-zA-Z0-9_\.]{1,30})(?=[/\s]|$)/i)
+    rows.push({href:a.href,user:brand?.[1]||identity?.[1]||printed?.[1]||null})
  }
  const next=[...document.querySelectorAll('a[href]')].find(a=>shown(a)&&(a.id=='pnnext'||a.rel=='next'||/^(next|next page|다음|다음 페이지)$/i.test((a.getAttribute('aria-label')||a.innerText||'').trim())))
  return {rows,next:next?.href,empty:/did not match any documents|일치하는 검색결과가 없습니다/i.test(document.body.innerText)}
@@ -115,6 +116,7 @@ class Browser:
         self.failures = 0
         self.last = 0
         self.initial = None
+        self.deadline = time.monotonic() + 39 * 60
 
     def __enter__(self):
         require_hosted()
@@ -144,6 +146,8 @@ class Browser:
 
     def open(self, link, *, query=None):
         require_hosted()
+        if time.monotonic() >= self.deadline and not self.halt:
+            self.halt = "time_budget"
         if self.halt:
             return self.halt
         if query is not None:
@@ -245,6 +249,7 @@ class Browser:
             if not row.get("posts") and not any(row.get(k) for k in ("name", "bio", "followers")):
                 row["status"] = "unverified"
         row["checked_at"] = int(time.time())
+        self.profile_cache.clear()
         self.profile_cache[name] = row
         return row
 

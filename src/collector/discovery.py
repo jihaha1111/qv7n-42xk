@@ -85,9 +85,16 @@ def evidence(profile, rules):
     """Keep only categories/counts of matching signals. Never export the source."""
     if profile.get("status") not in ("ok", None):
         return "review", [], []
-    fields = {k: str(profile.get(k) or "").casefold() for k in ("name", "bio", "user")}
+
+    def normalize(value):
+        text = str(value or "").casefold()
+        for term in rules.get("ignore", []):
+            text = text.replace(term.casefold(), " ")
+        return text
+
+    fields = {k: normalize(profile.get(k)) for k in ("name", "bio", "user")}
     posts = [
-        str(row.get("text") or "").casefold()
+        normalize(row.get("text"))
         for row in profile.get("posts", [])
         if row.get("kind") == "original"
     ]
@@ -111,6 +118,8 @@ def evidence(profile, rules):
         tags.append("repeat")
     if hits(main, "negative"):
         tags.append("other")
+    if hits(main, "ambiguous"):
+        return "review", tags + ["ambiguous"], []
     topics = hits(" ".join([main, *posts]), "expand")
     if (
         "name" in tags
@@ -132,7 +141,7 @@ class Page:
     unresolved: int = 0
 
 
-GATES = {"blocked", "challenge", "consent", "login", "rate_limited"}
+GATES = {"time_budget", "blocked", "challenge", "consent", "login", "rate_limited"}
 
 
 def explore(config, search, load, save=lambda _r: None):
@@ -146,16 +155,32 @@ def explore(config, search, load, save=lambda _r: None):
     max_new = config["profiles"]
     if not 1 <= max_pages <= 100 or not 1 <= max_new <= 400 or not 1 <= len(seeds) <= max_pages:
         raise ValueError("budget")
+    provided = config.get("provided")
+    depth = config.get("depth", 3)
+    if provided is not None and (
+        set(provided) != set(seeds) or sum(map(len, provided.values())) > 400
+    ):
+        raise ValueError("invalid supplied results")
+    if not 1 <= depth <= 10:
+        raise ValueError("depth")
     queue = [(q, 1) for q in seeds]
+    topic_counts = Counter()
+    waiting = []
+    limited = []
     seen_queries = set(seeds)
-    seen = set()
+    seen = set(config.get("processed", []))
+    previous = len(seen)
     found = {}
     outcomes = []
     result = {"pages": outcomes, "candidates": found, "existing": 0, "stop": None}
 
     def snapshot():
         result["counts"] = dict(Counter(r["label"] for r in found.values()))
-        result["unique"] = len(seen)
+        result["unique"] = len(seen) - previous
+        result["waiting"] = list(waiting)
+        result["remaining"] = list(queue)
+        result["limited"] = list(limited)
+        result["source"] = "provided" if provided is not None else "search"
         result["pending_queries"] = len(queue)
         save(result)
 
@@ -166,12 +191,14 @@ def explore(config, search, load, save=lambda _r: None):
 
     while queue and len(outcomes) < max_pages:
         q, page = queue.pop(0)
-        data = search(q, page)
+        data = Page(owners=provided[q]) if provided is not None else search(q, page)
         stats = {
             "query": q,
             "page": page,
             "state": data.state,
             "links": len(data.owners),
+            "more": data.more,
+            "invalid": 0,
             "unresolved": data.unresolved,
             "known": 0,
             "duplicates": 0,
@@ -186,24 +213,33 @@ def explore(config, search, load, save=lambda _r: None):
             if len(outcomes) >= 2 and all(x["state"] not in ("ok", "empty") for x in outcomes[-2:]):
                 return stop("unreadable")
             continue
-        suggestions = Counter()
         for owner in data.owners:
             try:
                 name = handle(owner)
             except ValueError:
-                stats["unresolved"] += 1
+                stats["invalid"] += 1
                 continue
-            if name in seen:
+            digest = token(salt, name)
+            if digest in seen:
                 stats["duplicates"] += 1
                 continue
-            if token(salt, name) in existing:
-                seen.add(name)
+            seen.add(digest)
+            if digest in existing:
                 result["existing"] += 1
                 stats["known"] += 1
                 continue
+            waiting.append(name)
+        if data.more and page >= depth:
+            limited.append((q, page))
+        elif data.more and (page == 1 or waiting or stats["known"]):
+            queue.append((q, page + 1))
+        elif data.more:
+            limited.append((q, page))
+        snapshot()
+        while waiting:
             if len(found) >= max_new:
                 return stop("profile_budget")
-            seen.add(name)
+            name = waiting[0]
             row = load(name)
             state = row.get("status", "ok")
             if row.get("user") != name:
@@ -215,20 +251,21 @@ def explore(config, search, load, save=lambda _r: None):
                 "basis": tags,
                 "status": state,
                 "first": len(outcomes) - 1,
+                "checked_at": row.get("checked_at"),
+                "originals": sum(p.get("kind") == "original" for p in row.get("posts", [])),
             }
+            waiting.pop(0)
             stats["added"] += 1
             if label == "confirmed":
                 stats["confirmed"] += 1
-                suggestions.update(topics)
+                topic_counts.update(topics)
             if state in GATES:
                 return stop(state)
             snapshot()
-        if data.more and page < config.get("depth", 3) and (stats["added"] or stats["known"]):
-            queue.append((q, page + 1))
-        # Expand only approved vocabulary observed in matching profiles.
-        for i, n in suggestions.most_common():
+        # Expand a predefined term only with independent supporting profiles.
+        for i, n in topic_counts.most_common():
             term = extra[i]
-            if n and term not in seen_queries:
+            if provided is None and n >= config.get("min_support", 2) and term not in seen_queries:
                 seen_queries.add(term)
                 queue.append((term, 1))
         # Complete initial coverage first. Order further work by newly confirmed owners.
