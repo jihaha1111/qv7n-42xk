@@ -216,3 +216,67 @@ def test_location_shape_does_not_relax_identity_validation(path, issue):
     page = KEY.split("/@")[0] + path if path.startswith("/") else "/@another"
     r = evaluate(KEY, 200, KEY, f'<meta property="og:url" content="{page}">53 views')
     assert r["status"] == "mismatch" and r["issue"] == issue and "views" not in r
+
+
+def test_compression_is_optional_and_bounded(monkeypatch):
+    import gzip
+    from email.message import Message
+    from io import BytesIO
+
+    from collector import direct
+
+    class Response(BytesIO):
+        def __init__(self, payload, encoding="", mime="text/html"):
+            super().__init__(payload)
+            self.headers = Message()
+            self.headers["Content-Type"] = mime
+            if encoding:
+                self.headers["Content-Encoding"] = encoding
+
+        def getheader(self, k):
+            return self.headers.get(k)
+
+    raw = b"example" * 10
+    zipped = gzip.compress(raw)
+    obs = []
+    monkeypatch.setattr(direct, "MAX_BYTES", len(raw))
+    for packet, enc in [(zipped, "gzip"), (raw, ""), (raw, "identity")]:
+        assert direct.read_html(Response(packet, enc), lambda *x: obs.append(x)) == raw.decode()
+    assert len(obs) == 3 and obs[0] == ("gzip", len(zipped), len(raw))
+    for packet, encoding in [
+        (zipped[:-2], "gzip"),
+        (b"broken", "gzip"),
+        (raw, "br"),
+        (raw + b"x", ""),
+        (gzip.compress(raw + b"xx"), "gzip"),
+        (zipped + zipped, "gzip"),
+    ]:
+        assert direct.read_html(Response(packet, encoding), lambda *x: obs.append(x)) == ""
+    assert direct.read_html(Response(zipped, "gzip", "application/json")) == ""
+    assert len(obs) == 3
+
+
+def test_compressed_page_count_and_zero_are_preserved(monkeypatch):
+    import gzip
+    from email.message import Message
+    from io import BytesIO
+
+    from collector.direct import read_html
+
+    def fetch(key):
+        body = doc(dict(post(0), public_view_count=0)).encode()
+        packet = BytesIO(gzip.compress(body))
+        packet.headers = Message()
+        packet.headers["Content-Type"] = "text/html; charset=utf-8"
+        packet.getheader = lambda _: "GZip"
+        return 200, key, read_html(packet, reader._record)
+
+    reader = Reader(fetch, interval=0)
+    monkeypatch.setenv("GITHUB_RUN_ID", "test")
+    monkeypatch.setenv("GITHUB_SHA", "test")
+    reports = []
+    process(dict(groups={OWNER: ["S00000"]}), reports.append, reader)
+    final = reports[-1]
+    volume = final["data"]["volume"]
+    assert volume["gzip"] == 1 and volume["wire_bytes"] < volume["expanded_bytes"]
+    assert final["requests"] == 1 and final["data"]["readings"][0]["views"] == 0

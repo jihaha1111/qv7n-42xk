@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
+import io
 import os
 import tempfile
 import threading
 import time
+import zlib
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -40,7 +44,32 @@ def expand_groups(groups):
     return result
 
 
-def read_once(key):
+def read_html(res, record=None):
+    """Bound both transfer and expanded sizes. Never re-fetch on a decode error."""
+    if res.headers.get_content_type() != "text/html":
+        return ""
+    encoding = (res.getheader("Content-Encoding") or "identity").strip().lower()
+    if encoding not in ("gzip", "identity"):
+        return ""
+    buf = res.read(MAX_BYTES + 1)
+    if len(buf) > MAX_BYTES:
+        return ""
+    if encoding == "gzip":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(buf)) as stream:
+                body = stream.read(MAX_BYTES + 1)
+        except (gzip.BadGzipFile, EOFError, zlib.error):
+            return ""
+    else:
+        body = buf
+    if len(body) > MAX_BYTES:
+        return ""
+    if record is not None:
+        record(encoding, len(buf), len(body))
+    return body.decode("utf-8", "replace")
+
+
+def read_once(key, *, record=None):
     require_hosted()
     parts = urlsplit(key)
     if key != url(*target(key)):
@@ -48,16 +77,19 @@ def read_once(key):
     conn = http.client.HTTPSConnection(parts.hostname, timeout=14)
     try:
         conn.request(
-            "GET", parts.path, headers={"Accept": "text/html", "User-Agent": "qv7n-42xk/1.0"}
+            "GET",
+            parts.path,
+            headers={
+                "Accept": "text/html",
+                "Accept-Encoding": "gzip",
+                "User-Agent": "qv7n-42xk/1.0",
+            },
         )
         res = conn.getresponse()
         if res.status != 200:
             loc = urljoin(key, res.getheader("Location", "")) if 300 <= res.status < 400 else key
             return res.status, loc, ""
-        if res.headers.get_content_type() != "text/html":
-            return res.status, key, ""
-        raw = res.read(MAX_BYTES + 1)
-        return res.status, key, raw.decode("utf-8", "replace") if len(raw) <= MAX_BYTES else ""
+        return res.status, key, read_html(res, record)
     finally:
         conn.close()
 
@@ -78,7 +110,8 @@ def evaluate(key, status, location, html):
 class Reader:
     def __init__(self, fetch=read_once, *, interval=1, clock=time.monotonic, sleep=time.sleep):
         self.interval = interval
-        self.fetch = fetch
+        self.volume = Counter()
+        self.fetch = partial(read_once, record=self._record) if fetch is read_once else fetch
         self.lock = threading.Lock()
         self.clock = clock
         self.sleep = sleep
@@ -89,6 +122,12 @@ class Reader:
         self.codes = Counter()
         self.issues = Counter()
         self.consecutive = 0
+
+    def _record(self, encoding, wire, expanded):
+        with self.lock:
+            self.volume[encoding] += 1
+            self.volume["wire_bytes"] += wire
+            self.volume["expanded_bytes"] += expanded
 
     def read(self, key):
         self.sleep(max(0, getattr(self.local, "available", 0) - self.clock()))
@@ -144,6 +183,7 @@ def process(config, save, reader=None):
         data = dict(readings=rows, status=counts, http=dict(reader.codes))
         if final:
             data["issues"] = dict(reader.issues)
+            data["volume"] = dict(reader.volume)
             data["metrics"] = dict(report.summary(), requests=reader.calls, stop=reader.halt)
         save(
             dict(
