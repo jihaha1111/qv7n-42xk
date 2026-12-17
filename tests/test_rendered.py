@@ -34,14 +34,16 @@ def test_rendered_results():
                  <a href="https://www.google.com/url?x=0">Threads · item_c<h3>Example</h3></a>
                  <a href="https://www.google.com/url?x=1">Threads<h3>Example (@item_d)</h3></a>
                  <a href="https://www.google.com/url?x=2">Threads<h3>Example</h3></a>
-                 <a href="https://example.invalid"><h3>Other</h3></a>
+                 <a href="https://example.invalid">Threads · decoy<h3>Other</h3></a>
+                 <div class="MjjYud">Threads · unrelated<a href="https://www.google.com/url?x=3">Threads<h3>Example (@other)</h3></a></div>
+                 <div class="tF2Cxc">Threads · item_e<a href="https://www.google.com/url?x=4"><h3>Example</h3></a></div>
                 </div><a id="pnnext" href="https://www.google.com/search?q=word+site%3Athreads.com&amp;start=10">Next</a>''')
                 return "ok"
 
             client.open = mock_open
             first = client.search("word", 1)
-            assert first.owners == ["item.a", "item_b", "item_c", "item_d"]
-            assert first.unresolved == 1 and first.more
+            assert first.owners == ["item.a", "item_b", "item_c", "item_d", "item_e"]
+            assert first.unresolved == 2 and first.more
             assert client.search("word", 2).state == "empty"
             assert client.search("word", 2).state == "repeat"
             assert client.search("word", 1).state == "repeat"

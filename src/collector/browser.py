@@ -89,13 +89,18 @@ RESULTS = r"""() => {
  for(const h of root.querySelectorAll('h3')){
     const a=h.closest('a[href]')||h.querySelector('a[href]')
     if(!a||!shown(h)||a.closest('#tads,#bottomads,[data-text-ad]'))continue
+    const direct=/^(www\.)?threads\.(com|net)$/.test(a.hostname)
+    const redirect=/^(www\.)?google\.com$/.test(a.hostname)&&a.pathname==='/url'
+    if(a.protocol!=='https:'||(!direct&&!redirect))continue
+    // A shared parent or grid can contain several unrelated authors.
     const box=a.closest('.tF2Cxc,.MjjYud,[data-snhf],[data-hveid]')||a.parentElement
-    const info=a.innerText+' '+(box?.innerText||'')
-    if(!/threads\b/i.test(info)&&!/(^|\.)threads\.(com|net)$/.test(a.hostname))continue
+    const isolated=box&&box!==root&&box.querySelectorAll('h3').length===1&&box.contains(h)
+    const info=isolated?box.innerText:a.innerText
     const identity=h.innerText.match(/\(@([a-zA-Z0-9_\.]{1,30})\)/)
     const brand=info.match(/Threads\s*[·•]\s*@?([a-zA-Z0-9_\.]{1,30})(?=\s|$)/i)
     const printed=info.match(/threads\.(?:com|net)\/(?:@|%40)([a-zA-Z0-9_\.]{1,30})(?=[/\s]|$)/i)
-    rows.push({href:a.href,user:brand?.[1]||identity?.[1]||printed?.[1]||null})
+    const labels=new Set([brand?.[1],identity?.[1],printed?.[1]].filter(Boolean).map(x=>x.toLowerCase()))
+    rows.push({href:a.href,user:labels.size===1?[...labels][0]:null})
  }
  const next=[...document.querySelectorAll('a[href]')].find(a=>shown(a)&&(a.id=='pnnext'||a.rel=='next'||/^(next|next page|다음|다음 페이지)$/i.test((a.getAttribute('aria-label')||a.innerText||'').trim())))
  return {rows,next:next?.href,empty:/did not match any documents|일치하는 검색결과가 없습니다/i.test(document.body.innerText)}
