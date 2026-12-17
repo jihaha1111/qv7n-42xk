@@ -73,6 +73,7 @@ def check(config, client, mode):
                     "equal": sum(a == b for a, b in comparable),
                 }
             out["unique_originals"] = len(items)
+            out["approximate"] = sum(x.get("approx") is True for x in r.rows)
             if not r.stop:
                 second = (
                     collect(items, client.read, db) if r.summary()["ok"] == len(items) else None

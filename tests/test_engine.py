@@ -140,3 +140,54 @@ def test_compat():
     assert data["batches"][2]["rows"][0]["views"] == 0
     assert len(data["csv"].splitlines()) == 4
     assert "Fixture 1" not in json.dumps(data)
+
+
+def test_navigation_metadata_and_caption_safety():
+    body = doc([post(0)])
+    first = f'<meta name="description" content="2 replies. 1.5K views."><link rel="canonical" href="{a}">'
+    r = metrics(body, OWNER, "S00000", "empty", initial=first)
+    assert (r["views"], r["approx"], r["basis"]) == (1500, True, "description")
+    assert (
+        metrics(body, OWNER, "S00000", "", initial='<button aria-label="조회 341회"></button>')[
+            "views"
+        ]
+        == 341
+    )
+    assert (
+        metrics(body, OWNER, "S00000", "", initial=f'<link rel="canonical" href="{b}">1 view')[
+            "status"
+        ]
+        == "mismatch"
+    )
+    assert (
+        metrics(
+            doc(dict(post(0), caption={"text": "my 222 views"})), OWNER, "S00000", "my 222 views"
+        )["status"]
+        == "missing"
+    )
+    assert metrics("", OWNER, "S00000", "555 views", initial="")["status"] == "unverified"
+    assert (
+        metrics(doc(dict(post(0), user={"username": "another"})), OWNER, "S00000", "22 views")[
+            "status"
+        ]
+        == "mismatch"
+    )
+
+
+def test_write_limits_and_multibyte():
+    from collector.export import sample_batches
+
+    def pack(n, size):
+        p = dict(
+            user=OWNER,
+            posts=[
+                dict(kind="original", user=OWNER, code=f"X{i:06d}", text="글" * size)
+                for i in range(n)
+            ],
+        )
+        return [len(b["rows"]) for b in sample_batches(p, [], 100)[1:]]
+
+    assert pack(325, 2) == [320, 5]
+    assert pack(3, 14000) == [2, 1]
+    with pytest.raises(ValueError):
+        pack(1, 30000)

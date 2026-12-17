@@ -16,6 +16,7 @@ class Document(HTMLParser):
         self.scripts = []
         self.meta = {}
         self.text = []
+        self.labels = []
         self.mode = None
         self.buf = []
         self.feed(source)
@@ -23,6 +24,8 @@ class Document(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        if a.get("aria-label"):
+            self.labels.append(a["aria-label"])
         if tag == "meta":
             self.meta[a.get("property") or a.get("name")] = a.get("content") or ""
         if tag == "link" and a.get("rel") == "canonical":
@@ -224,35 +227,52 @@ def profile(source, owner, links=(), header=None):
 
 PATTERNS = [
     re.compile(r"(?<![\w.,])(" + NUMBER + r")\s+views?\b", re.I),
-    re.compile(r"조회수\s*(" + NUMBER + r")(?![\d,.])"),
+    re.compile(r"(?<!\w)조회(?:수)?\s*[:：]?\s*(" + NUMBER + r")(?![\d,.a-zA-Z])"),
     re.compile(r"(?<![\w.,])(" + NUMBER + r")\s*(?:회\s*)?조회(?!수)"),
 ]
 
 
-def metrics(source, owner, code, visible=None):
+def display_values(text):
+    return {parsed for p in PATTERNS for item in p.findall(text) if (parsed := parse_number(item))}
+
+
+def metrics(source, owner, code, visible=None, *, initial=None):
     doc = Document(source)
     owner = handle(owner)
     expected = (owner, code)
     result = {"user": owner, "code": code, "url": url(owner, code)}
-    for k in ["canonical", "og:url"]:
-        if doc.meta.get(k):
-            try:
-                match = target(doc.meta[k])
-            except ValueError:
-                match = None
-            if match != expected:
-                return {**result, "status": "mismatch"}
+    original = Document(initial) if initial and initial != source else doc
+    docs = [doc] if original is doc else [doc, original]
+    for current in docs:
+        for k in ["canonical", "og:url"]:
+            if current.meta.get(k):
+                try:
+                    match = target(current.meta[k])
+                except ValueError:
+                    match = None
+                if match != expected:
+                    return {**result, "status": "mismatch"}
     counts = set()
-    for o in objects(doc.scripts):
+    captions = set()
+    matched = False
+    conflicting = False
+    for o in objects([d.scripts for d in reversed(docs)]):
+        caption = dict_or(o.get("caption")).get("text")
+        if isinstance(caption, str):
+            captions.update(display_values(caption))
         if o.get("code") != code:
             continue
         if owner_of(o.get("user")) not in (None, owner):
+            conflicting = True
             continue
+        matched = matched or owner_of(o.get("user")) == owner
         result.update(values(o))
         for fields in [o, dict_or(o.get("text_post_app_info"))]:
             for k in ["public_view_count", "view_count"]:
                 if (v := integer(fields.get(k))) is not None:
                     counts.add(v)
+    if conflicting:
+        return {**result, "status": "mismatch"}
     if len(counts) > 1:
         return {**result, "status": "ambiguous"}
     if counts:
@@ -263,14 +283,28 @@ def metrics(source, owner, code, visible=None):
             "approx": False,
             "basis": "matched_id",
         }
-    # Restrict text matching to the primary page's label, never other JSON posts.
-    for field, text in [
-        ("label", visible if visible is not None else " ".join(doc.text)),
-        ("description", doc.meta.get("og:description", "")),
+    # A literal count in an author's text is not a measurement. Never scan
+    # arbitrary embedded JSON for labels belonging to other posts.
+    if (
+        initial is not None
+        and not matched
+        and not any(d.meta.get(k) for d in docs for k in ("canonical", "og:url"))
+    ):
+        return {**result, "status": "unverified"}
+    for field, texts in [
+        (
+            "description",
+            [
+                d.meta.get(k, "")
+                for d in docs
+                for k in ("description", "og:description", "twitter:description", "og:title")
+            ],
+        ),
+        ("accessibility", [label for d in docs for label in d.labels]),
+        ("label", [visible] if visible is not None else [" ".join(doc.text)]),
+        ("document", [" ".join(original.text)]),
     ]:
-        matches = {
-            parsed for p in PATTERNS for item in p.findall(text) if (parsed := parse_number(item))
-        }
+        matches = {m for text in texts for m in display_values(text)} - captions
         if len(matches) > 1:
             return {**result, "status": "ambiguous"}
         if matches:

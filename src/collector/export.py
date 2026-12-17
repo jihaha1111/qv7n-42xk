@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from io import StringIO
 
 from .model import integer, iso, url
@@ -82,7 +83,18 @@ def sample_batches(profile, metrics, ts):
             approx={"views": bool(r.get("approx"))},
         )
     for step, batch in [("extension", posts), ("views", views)]:
-        rows = list(batch.values())
-        for i in range(0, len(rows), 350):
-            out.append(dict(step=step, user=user, rows=rows[i : i + 350]))
+        rows = []
+        size = 0
+        for value in batch.values():
+            n = len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()) + 1
+            if n >= 86_000:
+                raise ValueError("oversize record")
+            if len(rows) >= 320 or size + n > 86_000:
+                out.append(dict(step=step, user=user, rows=rows))
+                rows = []
+                size = 0
+            rows.append(value)
+            size += n
+        if rows:
+            out.append(dict(step=step, user=user, rows=rows))
     return out

@@ -114,6 +114,7 @@ class Browser:
         self.measure_cache = {}
         self.failures = 0
         self.last = 0
+        self.initial = None
 
     def __enter__(self):
         require_hosted()
@@ -159,6 +160,7 @@ class Browser:
         self.calls += 1
         page = self.page
         try:
+            self.initial = None
             response = page.goto(link, wait_until="domcontentloaded", timeout=20000)
             if self.halt:
                 return self.halt
@@ -178,6 +180,12 @@ class Browser:
                         return "mismatch"
                 elif target(page.url) != target(link):
                     return "mismatch"
+                elif response and target(link)[1]:
+                    # Reuse the main navigation body without another request.
+                    try:
+                        self.initial = response.text()
+                    except Error:
+                        pass
             return state
         except (Error, ValueError):
             self.failures += 1
@@ -251,7 +259,11 @@ class Browser:
         r = {"status": state}
         if state == "ok":
             r = metrics(
-                self.page.content(), owner, code, self.page.locator("body").inner_text(timeout=3000)
+                self.page.content(),
+                owner,
+                code,
+                self.page.locator("body").inner_text(timeout=3000),
+                initial=self.initial or "",
             )
         self.measure_cache[link] = r
         return r
