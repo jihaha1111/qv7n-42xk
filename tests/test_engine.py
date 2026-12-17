@@ -191,3 +191,18 @@ def test_write_limits_and_multibyte():
     assert pack(7, 4600) == [6, 1]
     with pytest.raises(ValueError):
         pack(1, 30000)
+
+
+def test_checkpoint_policy(tmp_path):
+    with journal(tmp_path / "sample") as db:
+        for n in [True, 0, -1, 1.5]:
+            with pytest.raises(ValueError, match="checkpoint"):
+                collect([], mock, db, checkpoint_every=n)
+        snapshots = []
+        collect(
+            [url(OWNER, "S00001"), url(OWNER, "S00002")],
+            mock,
+            db,
+            on_row=lambda rows: snapshots.append(len(rows)),
+        )
+        assert snapshots == [1, 2]

@@ -111,3 +111,59 @@ def test_cap(monkeypatch):
     assert r["requests"] == 6 and r["halt"] == "reader_error"
     with pytest.raises(ValueError):
         fake(monkeypatch, timeout, 3)
+
+
+@pytest.mark.parametrize(
+    ("other", "issue"),
+    [
+        ("https://invalid.example/path", "invalid_location"),
+        (KEY.split("/post/")[0], "profile_location"),
+        (url(OWNER, "other01"), "different_key"),
+        (url("another01", "S00000"), "different_owner"),
+    ],
+)
+def test_identity_categories(other, issue):
+    html = f'<link rel="canonical" href="{other}">10 views'
+    row = evaluate(KEY, 200, KEY, html)
+    assert row["status"] == "mismatch" and row["issue"] == issue
+    assert "views" not in row and other not in row.values()
+
+
+def test_issues_are_counts_and_stop_is_lossless(monkeypatch):
+    def mismatch(key):
+        row = dict(post(0), code=target(key)[1], user={"username": "outside_83"}, view_count=12)
+        return 200, key, doc(row)
+
+    r = fake(monkeypatch, mismatch)[-1]
+    assert r["halt"] == "reader_error" and r["requests"] == 6
+    assert r["data"]["issues"] == {"conflicting_record": 6}
+    assert r["data"]["status"] == {"mismatch": 6, "not_attempted": 26}
+    assert "outside_83" not in json.dumps(r)
+
+
+def test_parse_once(monkeypatch):
+    from collector.parse import Document
+
+    calls = []
+    original = Document.feed
+
+    def count(self, data):
+        calls.append(1)
+        return original(self, data)
+
+    monkeypatch.setattr(Document, "feed", count)
+    assert evaluate(KEY, 200, KEY, doc(dict(post(0), view_count=8)))["views"] == 8
+    assert len(calls) == 1
+
+
+def test_partial_checkpoints_remain_ordered(monkeypatch):
+    def data(key):
+        i = int(target(key)[1][1:])
+        return 200, key, doc(dict(post(i), view_count=i))
+
+    reports = fake(monkeypatch, data, 2, 57)
+    assert [len(r["data"]["readings"]) for r in reports] == [0, 25, 50, 57]
+    for r in reports:
+        indices = [row["views"] for row in r["data"]["readings"]]
+        assert indices == sorted(set(indices))
+    assert reports[-1]["data"]["issues"] == {}

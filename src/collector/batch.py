@@ -86,10 +86,21 @@ class Report:
 
 
 def collect(
-    items, fetch: Callable, db, *, parallel=1, ttl=1800, retry=0, clock=time.time, on_row=None
+    items,
+    fetch: Callable,
+    db,
+    *,
+    parallel=1,
+    ttl=1800,
+    retry=0,
+    clock=time.time,
+    on_row=None,
+    checkpoint_every=1,
 ):
     """Retry transient failures only. All live sessions run sequentially."""
     workers(parallel)
+    if type(checkpoint_every) is not int or checkpoint_every < 1:
+        raise ValueError("invalid checkpoint stride")
     if ttl < 0 or retry not in (0, 1):
         raise ValueError("invalid cache or retry policy")
     items = list(items)
@@ -142,7 +153,7 @@ def collect(
                     "INSERT OR REPLACE INTO readings VALUES(?,?,?)", (key, ts, json.dumps(value))
                 )
         known[key] = value
-        if on_row:
+        if on_row and len(known) % checkpoint_every == 0:
             on_row([known[k] for k in urls if k in known])
 
     def run(key):

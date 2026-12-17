@@ -72,7 +72,7 @@ def evaluate(key, status, location, html):
         return {"status": "redirect"}
     if not html or not code:
         return {"status": "unverified"}
-    return metrics(html, owner, code, initial=html)
+    return metrics(doc, owner, code, initial=doc)
 
 
 class Reader:
@@ -87,6 +87,7 @@ class Reader:
         self.halt = None
         self.calls = 0
         self.codes = Counter()
+        self.issues = Counter()
         self.consecutive = 0
 
     def read(self, key):
@@ -110,12 +111,15 @@ class Reader:
             self.local.available = self.clock() + self.interval
         with self.lock:
             state = row["status"]
+            if state == "mismatch":
+                # Aggregate a fixed parser category only, never a foreign address.
+                self.issues[row.pop("issue", "other")] += 1
             self.consecutive = 0 if state == "ok" else self.consecutive + 1
             if state in GATES:
                 self.halt = state
             elif self.consecutive >= 6 and not self.halt:
+                # Keep the original sixth failure for diagnosis while still stopping.
                 self.halt = "reader_error"
-                row = {"status": self.halt}
         return row
 
 
@@ -131,11 +135,10 @@ def process(config, save, reader=None):
 
     def checkpoint(rows, report=None):
         final = report is not None
-        if not final and len(rows) % 25:
-            return
         counts = dict(Counter(x["status"] for x in rows))
         data = dict(readings=rows, status=counts, http=dict(reader.codes))
         if final:
+            data["issues"] = dict(reader.issues)
             data["metrics"] = dict(report.summary(), requests=reader.calls, stop=reader.halt)
         save(
             dict(
@@ -151,5 +154,7 @@ def process(config, save, reader=None):
 
     with tempfile.TemporaryDirectory() as tmp, journal(Path(tmp) / "state") as db:
         checkpoint([])
-        report = collect(items, reader.read, db, parallel=parallel, on_row=checkpoint)
+        report = collect(
+            items, reader.read, db, parallel=parallel, on_row=checkpoint, checkpoint_every=25
+        )
         checkpoint(report.rows, report)

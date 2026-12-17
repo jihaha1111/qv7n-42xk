@@ -237,11 +237,14 @@ def display_values(text):
 
 
 def metrics(source, owner, code, visible=None, *, initial=None):
-    doc = Document(source)
+    # The static reader already parsed this document to check the response state.
+    doc = source if isinstance(source, Document) else Document(source)
     owner = handle(owner)
     expected = (owner, code)
     result = {"user": owner, "code": code, "url": url(owner, code)}
-    original = Document(initial) if initial and initial != source else doc
+    original = doc
+    if initial and initial != source:
+        original = initial if isinstance(initial, Document) else Document(initial)
     docs = [doc] if original is doc else [doc, original]
     for current in docs:
         for k in ["canonical", "og:url"]:
@@ -251,7 +254,15 @@ def metrics(source, owner, code, visible=None, *, initial=None):
                 except ValueError:
                     match = None
                 if match != expected:
-                    return {**result, "status": "mismatch"}
+                    if match is None:
+                        reason = "invalid_location"
+                    elif match[1] is None:
+                        reason = "profile_location"
+                    elif match[1] != code:
+                        reason = "different_key"
+                    else:
+                        reason = "different_owner"
+                    return {**result, "status": "mismatch", "issue": reason}
     counts = set()
     captions = set()
     matched = False
@@ -272,7 +283,7 @@ def metrics(source, owner, code, visible=None, *, initial=None):
                 if (v := integer(fields.get(k))) is not None:
                     counts.add(v)
     if conflicting:
-        return {**result, "status": "mismatch"}
+        return {**result, "status": "mismatch", "issue": "conflicting_record"}
     if len(counts) > 1:
         return {**result, "status": "ambiguous"}
     if counts:
