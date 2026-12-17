@@ -216,3 +216,12 @@ def test_bounded_progress():
     assert [len(v["readings"]) for v in saved] == [0, 1, 2]
     assert "Fixture" not in json.dumps(saved)
     assert explore(spec(), lambda *a: Page(state="time_budget"), None)["stop"] == "time_budget"
+
+
+def test_measurement_state():
+    limited = explore(spec(), lambda *args: Page(state="rate_limited"), None)
+    assert limited["coverage"] == "unmeasured" and limited["readable"] == 0
+    empty = explore(spec(), lambda *args: Page(state="empty"), None)
+    assert empty["coverage"] == "observed" and empty["readable"] == 2
+    partial = explore(spec(), lambda *args: Page(["x"], unresolved=1), lambda n: dict(user=n))
+    assert partial["coverage"] == "partial"

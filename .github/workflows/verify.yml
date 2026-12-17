@@ -13,10 +13,14 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           enable-cache: false
-      - run: |
+      - env:
+          RENDER_GENERATED: "1"
+          HOST_CLASS: ${{ runner.environment }}
+        run: |
           uv sync --python 3.11 --frozen --extra live
           .venv/bin/ruff check src tests
           .venv/bin/ruff format --check src tests
+          .venv/bin/python -m playwright install --with-deps chromium
           .venv/bin/pytest -q
           docker build -t sample .
           docker run --rm --read-only --network none --tmpfs /tmp sample demo > /tmp/result.json

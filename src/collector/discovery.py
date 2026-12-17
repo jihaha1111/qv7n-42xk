@@ -181,6 +181,21 @@ def explore(config, search, load, save=lambda _r: None):
         result["remaining"] = list(queue)
         result["limited"] = list(limited)
         result["source"] = "provided" if provided is not None else "search"
+        readable = sum(p["state"] in ("ok", "empty") for p in outcomes)
+        result["readable"] = readable
+        result["coverage"] = (
+            "unmeasured"
+            if not readable
+            else "partial"
+            if waiting
+            or queue
+            or limited
+            or readable < len(outcomes)
+            or result["stop"] not in (None, "finished")
+            or any(p["invalid"] or p["unresolved"] for p in outcomes)
+            or any(r["status"] != "ok" for r in found.values())
+            else "observed"
+        )
         result["pending_queries"] = len(queue)
         save(result)
 

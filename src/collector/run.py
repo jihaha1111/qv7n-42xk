@@ -111,6 +111,7 @@ def execute(config, mode, save):
                     data=data,
                     navigation_attempts=client.calls,
                     documents=client.documents,
+                    requests=client.requests,
                     responses=client.responses,
                     halt=client.halt,
                     failures=client.failures,

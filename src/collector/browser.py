@@ -107,6 +107,7 @@ class Browser:
         require_hosted()
         self.halt = None
         self.calls = 0
+        self.requests = 0
         self.documents = 0
         self.responses = 0
         self.pages = {}
@@ -137,6 +138,10 @@ class Browser:
                 if response.status in (403, 429):
                     self.halt = "rate_limited" if response.status == 429 else "blocked"
 
+        def requested(_request):
+            self.requests += 1
+
+        self.page.on("request", requested)
         self.page.on("response", counted)
         return self
 
