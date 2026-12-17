@@ -153,6 +153,9 @@ def explore(config, search, load, save=lambda _r: None):
     extra = rules.get("expand", [])
     max_pages = config["pages"]
     max_new = config["profiles"]
+    listings = config.get("listings_only", False)
+    if type(listings) is not bool:
+        raise ValueError("invalid scope")
     if not 1 <= max_pages <= 100 or not 1 <= max_new <= 400 or not 1 <= len(seeds) <= max_pages:
         raise ValueError("budget")
     provided = config.get("provided")
@@ -262,7 +265,7 @@ def explore(config, search, load, save=lambda _r: None):
             if len(found) >= max_new:
                 return stop("profile_budget")
             name = waiting[0]
-            row = load(name)
+            row = {"user": name, "status": "unverified"} if listings else load(name)
             state = row.get("status", "ok")
             if row.get("user") != name:
                 state = "mismatch"
