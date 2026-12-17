@@ -9,6 +9,7 @@ live = ["playwright>=1.49,<2", "pynacl>=1.5,<2"]
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
 [project.scripts]
+qv7n = "collector.cli:main"
 collector = "collector.cli:main"
 [build-system]
 requires = ["hatchling>=1.26"]
