@@ -1,0 +1,136 @@
+"""Manual verification entry point. No task input or source HTML in logs."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import traceback
+from collections import Counter
+from pathlib import Path
+
+from .batch import collect, journal
+from .browser import Browser, require_hosted
+from .discovery import explore
+from .envelope import publish
+from .model import handle, url
+
+
+def inspect_one(row):
+    posts = row.get("posts", [])
+    return {
+        "state": row["status"],
+        "checked_at": row.get("checked_at"),
+        "signals": [
+            k
+            for k in ("name", "bio", "followers", "link", "photo_present")
+            if (row.get(k) is not None if k == "followers" else row.get(k))
+        ],
+        "posts": len(posts),
+        "types": dict(Counter(r["kind"] for r in posts)),
+        "fields": {
+            k: sum(r.get(k) is not None for r in posts)
+            for k in ("text", "at", "likes", "replies", "reposts", "quotes", "shares", "reshares")
+        },
+        "with_media": sum(bool(r.get("attachments")) for r in posts),
+    }
+
+
+def check(config, client, mode):
+    if mode == "views":
+        items = config["urls"]
+        if not 1 <= len(items) <= 50:
+            raise ValueError("invalid size")
+        out = {}
+    else:
+        owner = handle(config["owner"])
+        row = client.load(owner)
+        out = {"profile": inspect_one(row)}
+        if mode == "profile":
+            return out
+        items = [url(owner, p["code"]) for p in row.get("posts", []) if p["kind"] == "original"][:4]
+    if not items:
+        return out
+    with tempfile.TemporaryDirectory() as tmp, journal(Path(tmp) / "state") as db:
+        r = collect(items, client.read, db)
+        out.update(metrics=r.summary(), status=dict(Counter(x["status"] for x in r.rows)))
+        if mode == "views":
+            out["readings"] = r.rows
+        else:
+            lookup = {p["code"]: p for p in row.get("posts", [])}
+            out["basis"] = dict(Counter(x.get("basis", "none") for x in r.rows))
+            for k in ("likes", "replies", "quotes", "reposts", "reshares", "shares"):
+                comparable = [
+                    (x[k], lookup[x["code"]][k])
+                    for x in r.rows
+                    if k in x and k in lookup[x["code"]]
+                ]
+                out[k] = {
+                    "present": sum(k in x for x in r.rows),
+                    "compared": len(comparable),
+                    "equal": sum(a == b for a, b in comparable),
+                }
+            out["unique_originals"] = len(items)
+            if not r.stop:
+                second = (
+                    collect(items, client.read, db) if r.summary()["ok"] == len(items) else None
+                )
+                out["recheck_calls"] = second.calls if second else None
+    return out
+
+
+def execute(config, mode, save):
+    started = time.monotonic()
+    base = {"mode": mode, "run": os.environ["GITHUB_RUN_ID"], "version": os.environ["GITHUB_SHA"]}
+    with Browser() as client:
+
+        def record(data, done=False):
+            save(
+                dict(
+                    base,
+                    completed=done,
+                    elapsed=round(time.monotonic() - started, 3),
+                    data=data,
+                    navigation_attempts=client.calls,
+                    documents=client.documents,
+                    responses=client.responses,
+                    halt=client.halt,
+                )
+            )
+
+        if mode == "discovery":
+            result = explore(config, client.search, client.load, record)
+        else:
+            result = check(config, client, mode)
+        record(result, True)
+
+
+def main():
+    require_hosted()
+    config = json.loads(os.environ.pop("BATCH_SPEC"))
+    if config["commit"] != os.environ["GITHUB_SHA"] or config["mode"] != os.environ["TASK"]:
+        raise ValueError("config mismatch")
+    if int(config["expires"]) < time.time():
+        raise ValueError("expired")
+    mode = config["mode"]
+    if mode not in ("verify", "profile", "views", "discovery"):
+        raise ValueError("invalid mode")
+    output = Path(os.environ["RUNNER_TEMP"]) / "envelope.bin"
+
+    def save(obj):
+        publish(obj, config["public"], output)
+
+    execute(config, mode, save)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        lines = [
+            f.lineno for f in traceback.extract_tb(exc.__traceback__) if "collector/" in f.filename
+        ]
+        print("Failure", type(exc).__name__, lines, file=sys.stderr)
+        sys.exit(1)
