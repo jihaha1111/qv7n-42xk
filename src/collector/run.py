@@ -134,14 +134,19 @@ def main():
     if int(config["expires"]) < time.time():
         raise ValueError("expired")
     mode = config["mode"]
-    if mode not in ("verify", "profile", "views", "discovery"):
+    if mode not in ("verify", "profile", "views", "discovery", "batch"):
         raise ValueError("invalid mode")
     output = Path(os.environ["RUNNER_TEMP"]) / "envelope.bin"
 
     def save(obj):
         publish(obj, config["public"], output)
 
-    execute(config, mode, save)
+    if mode == "batch":
+        from .direct import process
+
+        process(config, save)
+    else:
+        execute(config, mode, save)
 
 
 if __name__ == "__main__":
