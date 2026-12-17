@@ -167,3 +167,52 @@ def test_partial_checkpoints_remain_ordered(monkeypatch):
         indices = [row["views"] for row in r["data"]["readings"]]
         assert indices == sorted(set(indices))
     assert reports[-1]["data"]["issues"] == {}
+
+
+def test_confirmed_without_counter_does_not_retry_or_drop_next(monkeypatch):
+    def data(key):
+        i = int(target(key)[1][1:])
+        if i < 9:
+            return 200, key, doc(post(i))
+        return 200, key, doc(dict(post(i), view_count=0))
+
+    result = fake(monkeypatch, data, n=10)[-1]
+    assert result["halt"] is None and result["requests"] == 10
+    assert result["data"]["status"] == {"missing": 9, "ok": 1}
+    assert result["data"]["readings"][-1]["views"] == 0
+    assert all("views" not in row for row in result["data"]["readings"][:-1])
+
+
+def test_unverified_stops_and_distinct_from_missing(monkeypatch):
+    result = fake(monkeypatch, lambda k: (200, k, "<p>Other</p>"))[-1]
+    assert result["halt"] == "reader_error" and result["requests"] == 6
+    assert result["data"]["status"] == {"unverified": 6, "not_attempted": 26}
+
+
+@pytest.mark.parametrize(
+    "status,issue", [(403, "blocked"), (429, "rate_limited"), (401, "blocked")]
+)
+def test_missing_cannot_mask_restriction(monkeypatch, status, issue):
+    def data(key):
+        i = int(target(key)[1][1:])
+        return (200, key, doc(post(i))) if i < 7 else (status, key, "")
+
+    result = fake(monkeypatch, data, n=12)[-1]
+    assert result["halt"] == issue and result["requests"] == 8
+    assert result["data"]["status"] == {"missing": 7, issue: 1, "not_attempted": 4}
+
+
+@pytest.mark.parametrize(
+    ("path", "issue"),
+    [
+        ("/", "root_location"),
+        ("/t/sample01", "short_location"),
+        ("/@sample01/post/other/extra", "suffix_location"),
+        ("/other", "other_location"),
+        ("relative", "relative_location"),
+    ],
+)
+def test_location_shape_does_not_relax_identity_validation(path, issue):
+    page = KEY.split("/@")[0] + path if path.startswith("/") else "/@another"
+    r = evaluate(KEY, 200, KEY, f'<meta property="og:url" content="{page}">53 views')
+    assert r["status"] == "mismatch" and r["issue"] == issue and "views" not in r

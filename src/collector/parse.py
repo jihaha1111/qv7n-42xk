@@ -7,7 +7,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-from .model import CODE, NUMBER, handle, integer, parse_number, target, url
+from .model import CODE, HOSTS, NUMBER, handle, integer, parse_number, target, url
 
 
 class Document(HTMLParser):
@@ -236,6 +236,26 @@ def display_values(text):
     return {parsed for p in PATTERNS for item in p.findall(text) if (parsed := parse_number(item))}
 
 
+def location_issue(raw):
+    """Return a fixed shape label only. Never accept or follow an invalid link."""
+    try:
+        parts = urlsplit(raw)
+        if not parts.netloc and not parts.scheme and parts.path.startswith("/"):
+            return "relative_location"
+        if parts.scheme == "https" and parts.netloc.lower() in HOSTS:
+            path = parts.path.strip("/")
+            if not path:
+                return "root_location"
+            if path.startswith("t/"):
+                return "short_location"
+            if "/post/" in path and len(path.split("/")) > 3:
+                return "suffix_location"
+            return "other_location"
+    except ValueError:
+        pass
+    return "invalid_location"
+
+
 def metrics(source, owner, code, visible=None, *, initial=None):
     # The static reader already parsed this document to check the response state.
     doc = source if isinstance(source, Document) else Document(source)
@@ -255,7 +275,7 @@ def metrics(source, owner, code, visible=None, *, initial=None):
                     match = None
                 if match != expected:
                     if match is None:
-                        reason = "invalid_location"
+                        reason = location_issue(current.meta[k])
                     elif match[1] is None:
                         reason = "profile_location"
                     elif match[1] != code:

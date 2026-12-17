@@ -114,7 +114,12 @@ class Reader:
             if state == "mismatch":
                 # Aggregate a fixed parser category only, never a foreign address.
                 self.issues[row.pop("issue", "other")] += 1
-            self.consecutive = 0 if state == "ok" else self.consecutive + 1
+            # A verified document may legitimately omit its public counter.
+            # Missing is a terminal result, not a failed fetch or an invitation to retry.
+            if state in ("ok", "missing"):
+                self.consecutive = 0
+            else:
+                self.consecutive += 1
             if state in GATES:
                 self.halt = state
             elif self.consecutive >= 6 and not self.halt:
