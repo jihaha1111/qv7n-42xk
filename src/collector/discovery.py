@@ -141,7 +141,7 @@ class Page:
     unresolved: int = 0
 
 
-GATES = {"time_budget", "blocked", "challenge", "consent", "login", "rate_limited"}
+GATES = {"reader_error", "time_budget", "blocked", "challenge", "consent", "login", "rate_limited"}
 
 
 def explore(config, search, load, save=lambda _r: None):
@@ -170,6 +170,8 @@ def explore(config, search, load, save=lambda _r: None):
     seen_queries = set(seeds)
     seen = set(config.get("processed", []))
     previous = len(seen)
+    prior = set(seen)
+    encountered = set()
     found = {}
     outcomes = []
     result = {"pages": outcomes, "candidates": found, "existing": 0, "stop": None}
@@ -177,6 +179,7 @@ def explore(config, search, load, save=lambda _r: None):
     def snapshot():
         result["counts"] = dict(Counter(r["label"] for r in found.values()))
         result["unique"] = len(seen) - previous
+        result["prior_matches"] = len(encountered)
         result["waiting"] = list(waiting)
         result["remaining"] = list(queue)
         result["limited"] = list(limited)
@@ -217,6 +220,7 @@ def explore(config, search, load, save=lambda _r: None):
             "unresolved": data.unresolved,
             "known": 0,
             "duplicates": 0,
+            "prior_matches": 0,
             "added": 0,
             "confirmed": 0,
         }
@@ -236,6 +240,9 @@ def explore(config, search, load, save=lambda _r: None):
                 continue
             digest = token(salt, name)
             if digest in seen:
+                if digest in prior and digest not in encountered:
+                    stats["prior_matches"] += 1
+                    encountered.add(digest)
                 stats["duplicates"] += 1
                 continue
             seen.add(digest)
@@ -280,7 +287,12 @@ def explore(config, search, load, save=lambda _r: None):
         # Expand a predefined term only with independent supporting profiles.
         for i, n in topic_counts.most_common():
             term = extra[i]
-            if provided is None and n >= config.get("min_support", 2) and term not in seen_queries:
+            if (
+                provided is None
+                and config.get("expand", True)
+                and n >= config.get("min_support", 2)
+                and term not in seen_queries
+            ):
                 seen_queries.add(term)
                 queue.append((term, 1))
         # Complete initial coverage first. Order further work by newly confirmed owners.

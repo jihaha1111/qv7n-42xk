@@ -1,4 +1,4 @@
-"""Single, non-authenticated browser session, restricted to manual hosted runs."""
+"""Hosted document reader and independent, versioned results adapter."""
 
 from __future__ import annotations
 
@@ -112,6 +112,7 @@ class Browser:
         require_hosted()
         self.halt = None
         self.calls = 0
+        self.listing_calls = []
         self.requests = 0
         self.documents = 0
         self.responses = 0
@@ -154,31 +155,32 @@ class Browser:
         self.chrome.close()
         self.pw.stop()
 
-    def open(self, link, *, query=None):
+    def _begin(self):
         require_hosted()
         if time.monotonic() >= self.deadline and not self.halt:
             self.halt = "time_budget"
         if self.halt:
             return self.halt
-        if query is not None:
-            if not next_result(link, query):
-                raise ValueError("invalid search location")
-        else:
-            target(link)
-        from playwright.sync_api import Error
-
         delay = self.last + 2 - time.monotonic()
         if delay > 0:
             time.sleep(delay)
         self.last = time.monotonic()
         self.calls += 1
+        return None
+
+    def open(self, link):
+        target(link)
+        if state := self._begin():
+            return state
+        from playwright.sync_api import Error
+
         page = self.page
         try:
             self.initial = None
             response = page.goto(link, wait_until="domcontentloaded", timeout=20000)
             if self.halt:
                 return self.halt
-            page.wait_for_timeout(3200 if query else 2500)
+            page.wait_for_timeout(2500)
             text = page.locator("body").inner_text(timeout=4000)
             challenge = page.locator(
                 '#captcha-form:visible, .g-recaptcha:visible, iframe[src*="recaptcha"]:visible'
@@ -189,10 +191,7 @@ class Browser:
             if self.halt:
                 return self.halt
             if state == "ok":
-                if query:
-                    if not next_result(page.url, query):
-                        return "mismatch"
-                elif target(page.url) != target(link):
+                if target(page.url) != target(link):
                     return "mismatch"
                 elif response and target(link)[1]:
                     # Reuse the main navigation body without another request.
@@ -205,6 +204,28 @@ class Browser:
             self.failures += 1
             return self.halt or "transient"
 
+    def _listing(self, link, query):
+        if state := self._begin():
+            return state, None
+        from .listing import invoke
+
+        result = invoke(link, query)
+        for metric in ("documents", "requests", "responses"):
+            setattr(self, metric, getattr(self, metric) + result.get(metric, 0))
+        self.listing_calls.append(
+            {
+                k: v
+                for k, v in result.items()
+                if k in ("version", "state", "requests", "responses", "documents", "http", "reason")
+            }
+        )
+        state = result["state"]
+        if state == "reader_error":
+            self.failures += 1
+        if state in GATES:
+            self.halt = state
+        return state, result.get("doc") if state == "ok" else None
+
     def search(self, phrase, number):
         query = phrase.strip() + " site:threads.com"
         if not phrase or len(phrase) > 96 or any(c in phrase for c in "\n\r:/"):
@@ -216,10 +237,9 @@ class Browser:
         if not link or link in self.visited:
             return Page(state="repeat")
         self.visited.add(link)
-        state = self.open(link, query=query)
+        state, doc = self._listing(link, query)
         if state != "ok":
             return Page(state=state)
-        doc = self.page.evaluate(RESULTS)
         if not doc:
             return Page(state="no_region")
         names = []

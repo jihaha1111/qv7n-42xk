@@ -225,3 +225,39 @@ def test_measurement_state():
     assert empty["coverage"] == "observed" and empty["readable"] == 2
     partial = explore(spec(), lambda *args: Page(["x"], unresolved=1), lambda n: dict(user=n))
     assert partial["coverage"] == "partial"
+
+
+def test_isolated_listing_is_not_local(monkeypatch):
+    from collector.listing import invoke, read
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    for run in [invoke, read]:
+        with pytest.raises(PermissionError):
+            run("https://www.google.com/search?q=fixture", "fixture")
+
+
+def test_prior_and_exact_plan():
+    cfg = spec()
+    cfg.update(expand=False, processed=[token(cfg["salt"], "old")])
+    called = []
+
+    def query(q, n):
+        called.append(q)
+        return Page(["new", "old", "@OLD", "already", "other"], False)
+
+    out = explore(cfg, query, lambda name: dict(user=name, name="physics moon"))
+    assert called == cfg["queries"]
+    assert out["prior_matches"] == 1 and out["unique"] == 3 and out["existing"] == 1
+    assert [v["prior_matches"] for v in out["pages"]] == [1, 0]
+    assert out["counts"] == {"confirmed": 2}
+
+
+def test_reader_failure_stops():
+    calls = []
+
+    def broken(q, n):
+        calls.append((q, n))
+        return Page(state="reader_error")
+
+    out = explore(spec(), broken, None)
+    assert len(calls) == 1 and out["coverage"] == "unmeasured"

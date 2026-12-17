@@ -27,6 +27,11 @@ jobs:
         run: |
           uv sync --python 3.11 --frozen --no-dev --extra live
           .venv/bin/python -m playwright install --with-deps chromium
+      - name: Isolated runtime
+        if: inputs.task == 'discovery'
+        run: |
+          uv sync --frozen --project providers/listing
+          providers/listing/.venv/bin/python -m patchright install chromium
       - name: Run
         env:
           TASK: ${{ inputs.task }}

@@ -115,6 +115,7 @@ def execute(config, mode, save):
                     responses=client.responses,
                     halt=client.halt,
                     failures=client.failures,
+                    listing_calls=client.listing_calls,
                 )
             )
 
