@@ -1,10 +1,17 @@
 name: Package
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      track:
+        type: choice
+        required: true
+        options: ['0','1','2','3','4','5']
+        default: '0'
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: package-single
+  group: package-${{ inputs.track }}
   cancel-in-progress: false
 jobs:
   run:
@@ -28,7 +35,7 @@ jobs:
       - name: Check
         id: check
         env:
-          REQUEST: ${{ secrets.PACK_REQUEST }}
+          REQUEST: ${{ secrets[format('PACK_REQUEST_{0}', inputs.track)] }}
           HOST_CLASS: ${{ runner.environment }}
         run: .venv/bin/python -m collector.pack first
       - name: Index
