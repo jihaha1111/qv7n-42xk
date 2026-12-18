@@ -87,3 +87,27 @@ def test_network_marker_is_scoped_to_this_run_and_never_a_literal():
     for invalid in (b"", b"127.0.0.1", b"invalid", b"192.168.1.2"):
         with pytest.raises(ValueError):
             marker(invalid, "ab" * 32)
+
+
+def test_control_read_recovers_without_extra_work(monkeypatch):
+    events = iter([OSError(), False])
+
+    def probe():
+        e = next(events)
+        if isinstance(e, Exception):
+            raise e
+        return e
+
+    waited = []
+    monkeypatch.setattr("collector.partition.signalled", probe)
+    reader = Cooperative(fake, interval=0, sleep=waited.append)
+    reader.calls = 25
+    assert reader._admit() and reader.calls == 26 and not reader.halt and waited == [2]
+
+    def broken():
+        raise OSError()
+
+    monkeypatch.setattr("collector.partition.signalled", broken)
+    reader.calls = 50
+    assert not reader._admit() and reader.calls == 50 and reader.halt == "signal_error"
+    assert waited == [2, 2, 6]

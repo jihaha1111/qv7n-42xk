@@ -44,10 +44,16 @@ def signalled():
 class Cooperative(Reader):
     def _admit(self):
         if not self.halt and self.calls and self.calls % 25 == 0:
-            try:
-                if signalled():
-                    self.halt = "peer_stop"
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            for delay in (0, 2, 6):
+                if delay:
+                    self.sleep(delay)
+                try:
+                    if signalled():
+                        self.halt = "peer_stop"
+                    break
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    continue
+            else:
                 self.halt = "signal_error"
         return super()._admit()
 
