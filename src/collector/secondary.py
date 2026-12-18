@@ -10,6 +10,7 @@ import http.client
 import io
 import json
 import re
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from .browser import require_hosted
@@ -74,6 +75,55 @@ def read_grant(data, private, job, files):
     return doc["entries"]
 
 
+def _put(host, target, fh, asset, offset):
+    conn = http.client.HTTPSConnection(host, timeout=145)
+    total = asset["bytes"]
+    try:
+        if offset is None:
+            body = b""
+            headers = {"Content-Length": "0", "Content-Range": f"bytes */{total}"}
+        else:
+            require(0 <= offset < total)
+            fh.seek(offset)
+            body = fh
+            headers = {"Content-Length": str(total - offset), "Content-Type": asset["mime"]}
+            if offset:
+                headers["Content-Range"] = f"bytes {offset}-{total - 1}/{total}"
+        conn.request("PUT", target, body=body, headers=headers)
+        res = conn.getresponse()
+        data = res.read(24576)
+        return res.status, data, res.getheader("Range") if res.status == 308 else None
+    except (OSError, http.client.HTTPException):
+        return 0, b"", None
+    finally:
+        conn.close()
+
+
+def _resume(fh, asset, host, target):
+    """Probe the same session after an interrupted write. Never follow redirects."""
+    offset = 0
+    retries = 0
+    committed = -1
+    for _ in range(7):
+        code, data, received = _put(host, target, fh, asset, offset)
+        if code == 308:
+            if received is None:
+                offset = 0
+            else:
+                match = re.fullmatch(r"bytes=0-([0-9]{1,10})", received)
+                require(match)
+                offset = int(match[1]) + 1
+            require(committed < offset < asset["bytes"])
+            committed = offset
+        elif code in (0, 500, 502, 503, 504) and retries < 3:
+            time.sleep(2**retries)
+            retries += 1
+            offset = None
+        else:
+            return code, data
+    return 0, b""
+
+
 def transfer(entry, asset, folder):
     require_hosted()
     if len(entry) == 1:
@@ -82,24 +132,15 @@ def transfer(entry, asset, folder):
     require(digest == asset["digest"] and re.fullmatch("[a-f0-9]{64}", digest))
     path = folder / digest
     host, target = destination(session)
-    conn = http.client.HTTPSConnection(host, timeout=145)
     try:
         with path.open("rb") as fh:
             require(
                 path.stat().st_size == asset["bytes"]
                 and hashlib.file_digest(fh, "sha256").hexdigest() == digest
             )
-            fh.seek(0)
-            conn.request(
-                "PUT",
-                target,
-                body=fh,
-                headers={"Content-Length": str(asset["bytes"]), "Content-Type": asset["mime"]},
-            )
-        res = conn.getresponse()
-        data = res.read(24576)
-        if res.status not in (200, 201):
-            return ["check", res.status]
+            code, data = _resume(fh, asset, host, target)
+        if code not in (200, 201):
+            return ["check", code]
         record = json.loads(data)
         require(
             record["id"] == identity
@@ -108,11 +149,9 @@ def transfer(entry, asset, folder):
             and not record["shared"]
         )
         require(int(record["size"]) == asset["bytes"] and record["sha256Checksum"] == digest)
-        return ["stored", res.status]
+        return ["stored", code]
     except (KeyError, TypeError, ValueError, OSError, MediaIssue, http.client.HTTPException):
         return ["check", 0]
-    finally:
-        conn.close()
 
 
 def apply(entries, files, folder):

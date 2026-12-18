@@ -201,3 +201,77 @@ def test_dispatch_does_not_export_any_session_or_data(tmp_path, monkeypatch, var
     result = SealedBox(destination).decrypt((tmp_path / "receipt.bin").read_bytes())
     assert b"upload_id" not in result and b"example-test-id" not in result
     assert json.loads(result)["secondary"] == [["stored", 200]]
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected", "offsets"),
+    [
+        ([(503, None), (200, None)], ["stored", 200], [0, None]),
+        ([(0, None), (308, "bytes=0-31"), (201, None)], ["stored", 201], [0, None, 32]),
+        ([(502, None), (308, None), (200, None)], ["stored", 200], [0, None, 0]),
+        ([(504, None), (308, "bytes=1-10")], ["check", 0], [0, None]),
+        ([(500, None), (308, "bytes=0-999")], ["check", 0], [0, None]),
+        ([(503, None)] * 4, ["check", 503], [0, None, None, None]),
+        ([(403, None)], ["check", 403], [0]),
+        ([(429, None)], ["check", 429], [0]),
+        ([(0, None), (404, None)], ["check", 404], [0, None]),
+        ([(503, None), (301, None)], ["check", 301], [0, None]),
+        ([(308, "bytes=0-1")] * 2, ["check", 0], [0, 2]),
+        ([(308, "bytes=0-3"), (308, "bytes=0-1")], ["check", 0], [0, 4]),
+        ([(308, None), (308, None)], ["check", 0], [0, 0]),
+        ([(308, f"bytes=0-{n}") for n in range(7)], ["check", 0], list(range(7))),
+    ],
+)
+def test_recover_same_session(tmp_path, monkeypatch, steps, expected, offsets):
+    monkeypatch.setattr(secondary, "require_hosted", lambda: None)
+    monkeypatch.setattr(secondary.time, "sleep", lambda _: None)
+    (tmp_path / DIGEST).write_bytes(BODY)
+    calls = []
+
+    class Session:
+        def __init__(self, host, timeout):
+            assert host == "www.googleapis.com"
+
+        def request(self, method, target, body, headers):
+            assert method == "PUT" and "https://www.googleapis.com" + target == HOST
+            offset = offsets[len(calls)]
+            self.status, self.received = steps[len(calls)]
+            calls.append(offset)
+            if offset is None:
+                assert body == b"" and headers == {
+                    "Content-Length": "0",
+                    "Content-Range": f"bytes */{len(BODY)}",
+                }
+            else:
+                assert body.read() == BODY[offset:]
+                assert headers["Content-Length"] == str(len(BODY) - offset)
+                if offset:
+                    assert headers["Content-Range"] == f"bytes {offset}-{len(BODY) - 1}/{len(BODY)}"
+            if not self.status:
+                raise TimeoutError()
+
+        def getresponse(self):
+            return self
+
+        def read(self, n):
+            return json.dumps(
+                dict(
+                    id=EXAMPLE[1],
+                    size=len(BODY),
+                    parents=[EXAMPLE[2]],
+                    sha256Checksum=DIGEST,
+                    trashed=False,
+                    shared=False,
+                )
+            ).encode()
+
+        def getheader(self, name):
+            assert name == "Range"
+            return self.received
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(secondary.http.client, "HTTPSConnection", Session)
+    assert secondary.transfer(EXAMPLE, SOURCE, tmp_path) == expected
+    assert calls == offsets
