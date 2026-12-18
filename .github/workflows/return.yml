@@ -1,0 +1,43 @@
+name: Return
+on: workflow_dispatch
+permissions: {}
+jobs:
+  return:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    steps:
+      - id: collect
+        env:
+          PART0: ${{ secrets.PACK_REPLY_0 }}
+          PART1: ${{ secrets.PACK_REPLY_1 }}
+          PART2: ${{ secrets.PACK_REPLY_2 }}
+          PART3: ${{ secrets.PACK_REPLY_3 }}
+          PART4: ${{ secrets.PACK_REPLY_4 }}
+          PART5: ${{ secrets.PACK_REPLY_5 }}
+          PART6: ${{ secrets.PACK_REPLY_6 }}
+          PART7: ${{ secrets.PACK_REPLY_7 }}
+          PART8: ${{ secrets.PACK_REPLY_8 }}
+        run: |
+          python3 - <<'PY'
+          import os,base64,sys,json,re
+          from pathlib import Path
+          try:
+              data=base64.b64decode("".join(os.environ.pop("PART"+str(i),"") for i in range(9)),validate=True)
+              doc=json.loads(data)
+              if set(doc)!={"job","packets"} or not re.fullmatch("[a-f0-9]{32}",doc["job"]) or not isinstance(doc["packets"],list):
+                  raise ValueError()
+              if len(doc["packets"])>12: raise ValueError()
+              for packet in doc["packets"]:
+                  if not 60<len(base64.b64decode(packet,validate=True))<240000: raise ValueError()
+              (Path(os.environ["RUNNER_TEMP"])/"answer.bin").write_bytes(data)
+              with open(os.environ["GITHUB_OUTPUT"],"a") as f: print("tag="+doc["job"],file=f)
+          except Exception:
+              sys.exit("Invalid delivery")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reply-${{ steps.collect.outputs.tag }}
+          path: ${{ runner.temp }}/answer.bin
+          retention-days: 1
+          if-no-files-found: error

@@ -1,0 +1,67 @@
+name: Package
+on: workflow_dispatch
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: package-single
+  cancel-in-progress: false
+jobs:
+  run:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          enable-cache: false
+      - name: Setup
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y --no-install-recommends ffmpeg
+          fi
+          uv sync --frozen --no-dev --python 3.11 --extra live
+      - name: Check
+        id: check
+        env:
+          REQUEST: ${{ secrets.PACK_REQUEST }}
+          HOST_CLASS: ${{ runner.environment }}
+        run: .venv/bin/python -m collector.pack first
+      - name: Index
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ask
+          path: ${{ runner.temp }}/transfer/request.bin
+          if-no-files-found: error
+          retention-days: 1
+      - name: Await
+        if: steps.check.outputs.pending == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOST_CLASS: ${{ runner.environment }}
+        run: .venv/bin/python -m collector.pack wait
+      - name: Finish
+        if: steps.check.outputs.pending == '1'
+        env:
+          HOST_CLASS: ${{ runner.environment }}
+        run: .venv/bin/python -m collector.pack send
+      - name: Receipt
+        if: steps.check.outputs.pending == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: receipt
+          path: ${{ runner.temp }}/transfer/receipt.bin
+          if-no-files-found: error
+          retention-days: 1
+      - name: Release
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,shutil
+          shutil.rmtree(Path(os.environ["RUNNER_TEMP"])/"transfer",ignore_errors=True)
+          PY
