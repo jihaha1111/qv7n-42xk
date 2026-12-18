@@ -63,7 +63,9 @@ def lookup(output, name, job):
             ["gh", "api", prefix + path], timeout=25, stderr=subprocess.DEVNULL
         )
 
-    end = time.monotonic() + 660
+    # Several peers share one return channel. Give a slow peer time to
+    # finish without re-running the initial stage or prolonging any grant.
+    end = time.monotonic() + 1200
     while time.monotonic() < end:
         try:
             arts = json.loads(fetch("artifacts?per_page=3&name=" + name))["artifacts"]
@@ -91,7 +93,7 @@ def lookup(output, name, job):
                 return
         except (OSError, subprocess.SubprocessError, zipfile.BadZipFile):
             pass
-        time.sleep(9)
+        time.sleep(min(9, max(0, end - time.monotonic())))
     raise TimeoutError
 
 
