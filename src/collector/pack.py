@@ -21,8 +21,9 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
+from . import secondary
 from .browser import require_hosted
-from .codec import MediaIssue, compress, read_public, require, submit
+from .codec import MediaIssue, compress, inspect, read_public, require, submit
 from .direct import read_once
 from .discovery import GATES
 from .envelope import publish
@@ -107,6 +108,16 @@ def prepare(cfg, root, job):
     private = PrivateKey.generate()
     dest = root / "files"
     dest.mkdir()
+    variant = cfg.get("variant", "single")
+    require(variant in ("single", "both", "source"))
+    secondary_dir = root / "secondary"
+    if variant != "single":
+        secondary_dir.mkdir()
+    expected = cfg.get("expected", {})
+    if variant == "source":
+        require(len(expected) == sum(r[2] - r[3].bit_count() for r in entries))
+    else:
+        require(not expected)
     lock = threading.Lock()
     pace = threading.Lock()
     stop = threading.Event()
@@ -115,6 +126,7 @@ def prepare(cfg, root, job):
         recipient=bytes(private.public_key).hex(),
         items=[],
         input_sizes=[],
+        inputs=[],
         rows=[],
         errors=Counter(),
         http=Counter(),
@@ -143,7 +155,7 @@ def prepare(cfg, root, job):
             status, loc, html = read_once(url(user, code))
             with lock:
                 report["http"][str(status)] += 1
-            reason, items = select(row, status, loc, html)
+            reason, items = select(row, status, loc, html, largest=variant != "single")
             result["status"] = reason
             if reason in GATES or status in (401, 403, 429) or status >= 500:
                 halt(reason)
@@ -154,14 +166,28 @@ def prepare(cfg, root, job):
                     with tempfile.TemporaryDirectory(dir=root) as tmp:
                         base = Path(tmp)
                         raw = base / "original"
+                        if variant == "source":
+                            require(expected.get(code + "/" + str(slot)) == origin, "changed")
                         read_public(source, raw)
                         input_size = raw.stat().st_size
-                        result_file, attrs = compress(raw, base)
-                        require(kind == attrs["kind"], "type")
+                        if variant == "source":
+                            require(inspect(raw)[0] == kind, "type")
+                            attrs = {"kind": kind}
+                        else:
+                            result_file, attrs = compress(raw, base)
+                            require(kind == attrs["kind"], "type")
+                        if variant != "single":
+                            original = secondary.descriptor(raw, kind)
                         with lock:
-                            final = dest / attrs["digest"]
-                            if not final.exists():
-                                result_file.replace(final)
+                            if variant != "source":
+                                final = dest / attrs["digest"]
+                                if not final.exists():
+                                    result_file.replace(final)
+                            if variant != "single":
+                                local = secondary_dir / original["digest"]
+                                if not local.exists():
+                                    raw.replace(local)
+                                report["inputs"].append(original)
                             report["items"].append(
                                 dict(user=user, code=code, slot=slot, origin=origin, **attrs)
                             )
@@ -200,7 +226,16 @@ def prepare(cfg, root, job):
     (root / "private").write_bytes(bytes(private))
     # Kept on this runner's temporary disk only, never included in artifacts.
     (root / "state").write_text(
-        json.dumps(dict(public=cfg["public"], **state, items=report["items"], bucket=cfg["bucket"]))
+        json.dumps(
+            dict(
+                public=cfg["public"],
+                **state,
+                items=report["items"],
+                bucket=cfg["bucket"],
+                variant=variant,
+                inputs=report["inputs"],
+            )
+        )
     )
     return bool(report["items"])
 
@@ -215,7 +250,14 @@ def send(root):
         and state["version"] == os.environ["GITHUB_SHA"]
         and state["run"] == os.environ["GITHUB_RUN_ID"]
     )
-    files = {x["digest"]: x for x in state["items"]}
+    variant = state.get("variant", "single")
+    grants = None
+    if variant != "single":
+        require(len(state["inputs"]) == len(state["items"]))
+        grants = secondary.read_grant(answer["packets"].pop(), key, job, state["inputs"])
+    files = {x["digest"]: x for x in state["items"]} if variant != "source" else {}
+    if variant == "source":
+        require(not answer["packets"])
     tickets = {}
     scope = None
     for packet in answer["packets"]:
@@ -236,6 +278,8 @@ def send(root):
     with cf.ThreadPoolExecutor(max_workers=5) as executor:
         receipt = list(executor.map(deliver, tickets))
     result = dict(job=job, run=state["run"], version=state["version"], receipts=receipt)
+    if grants is not None:
+        result["secondary"] = secondary.apply(grants, state["inputs"], root / "secondary")
     publish(result, state["public"], root / "receipt.bin")
 
 

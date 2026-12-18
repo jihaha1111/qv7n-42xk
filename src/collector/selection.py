@@ -26,7 +26,7 @@ def plan(entries):
     return entries
 
 
-def choose(asset):
+def choose(asset, largest=False):
     if not isinstance(asset, dict):
         return
     moving = (
@@ -55,12 +55,13 @@ def choose(asset):
             continue
         long = max(w, h)
         limit = 854 if moving else 1280
-        candidates.append(((long >= limit, -long if long >= limit else long), source))
+        rank = (w * h, long) if largest else (long >= limit, -long if long >= limit else long)
+        candidates.append((rank, source))
     if candidates:
         return ("video" if moving else "photo", max(candidates)[1])
 
 
-def select(entry, status, loc, body):
+def select(entry, status, loc, body, largest=False):
     user, code, n, mask = entry
     doc = Document(body)
     state = status_of(loc, status, " ".join(doc.text), False)
@@ -107,7 +108,7 @@ def select(entry, status, loc, body):
         for pos, asset in enumerate(assets):
             if mask & (1 << pos):
                 continue
-            option = choose(asset)
+            option = choose(asset, largest=largest)
             if not option:
                 continue
             ident = str(asset.get("pk") or asset.get("id") or "")
