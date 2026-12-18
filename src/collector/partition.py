@@ -18,7 +18,7 @@ from .model import target
 def split_keys(groups, n, i):
     if type(n) is not int or not 1 <= n <= 20 or type(i) is not int or not 0 <= i < n:
         raise ValueError("partition")
-    keys = expand_groups(groups)
+    keys = expand_groups(groups, workers=n)
     if not n <= len(keys):
         raise ValueError("empty partition")
     # Validation of the full list rejects duplicate keys, including cross-owner duplicates.
@@ -27,6 +27,51 @@ def split_keys(groups, n, i):
         user, code = target(key)
         result.setdefault(user, []).append(code)
     return result
+
+
+def distribute(groups, width):
+    """One validated, independently addressed work list per participant."""
+    if type(width) is not int or not 2 <= width <= 20:
+        raise ValueError("width")
+    keys = expand_groups(groups, workers=width)
+    if len(keys) < width:
+        raise ValueError("empty partition")
+    result = [{} for _ in range(width)]
+    for pos, key in enumerate(keys):
+        user, code = target(key)
+        result[pos % width].setdefault(user, []).append(code)
+    return result
+
+
+def packed(groups, width):
+    from hashlib import sha256
+
+    buckets = distribute(groups, width)
+    parts = [json.dumps(p, separators=(",", ":")).encode() for p in buckets]
+    if any(len(p) >= 46500 for p in parts):
+        raise ValueError("reduce batch size")
+    return [sha256(p).hexdigest() for p in parts], parts
+
+
+def unpack(index, width, fingerprints, raw):
+    from hashlib import sha256
+
+    if (
+        type(width) is not int
+        or not 2 <= width <= 20
+        or type(index) is not int
+        or not 0 <= index < width
+        or not isinstance(fingerprints, list)
+        or len(fingerprints) != width
+        or len(set(fingerprints)) != width
+        or not 0 < len(raw) < 46500
+        or not hmac.compare_digest(sha256(raw).hexdigest(), fingerprints[index])
+    ):
+        raise ValueError("unexpected input")
+    groups = json.loads(raw)
+    if len(expand_groups(groups)) > 2400:
+        raise ValueError("unexpected size")
+    return groups
 
 
 def signalled():
@@ -89,7 +134,13 @@ def shard(config, save, index, count, reader=None):
         or config.get("spread") is not True
     ):
         raise ValueError("unapproved pool")
-    groups = split_keys(config["groups"], count, index)
+    raw = os.environ.pop("SLOT_INPUT", "").encode()
+    if "fingerprints" in config:
+        if "groups" in config:
+            raise ValueError("ambiguous input")
+        groups = unpack(index, count, config["fingerprints"], raw)
+    else:
+        groups = split_keys(config["groups"], count, index)
     network = None
     if reader is None:
         from .browser import require_hosted
@@ -108,7 +159,7 @@ def shard(config, save, index, count, reader=None):
 
 def combine(groups, parts):
     n = len(parts)
-    expected = expand_groups(groups)
+    expected = expand_groups(groups, workers=n)
     if not parts or n > 20:
         raise ValueError("workers")
     ordered = sorted(parts, key=lambda a: a["index"])

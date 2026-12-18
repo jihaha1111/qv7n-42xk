@@ -26,8 +26,11 @@ MAX_ITEMS = 2500
 PARALLEL = 2
 
 
-def expand_groups(groups):
-    if not isinstance(groups, dict) or not 1 <= len(groups) <= MAX_ITEMS:
+def expand_groups(groups, *, workers=1):
+    if type(workers) is not int or not 1 <= workers <= 20:
+        raise ValueError("workers")
+    capacity = MAX_ITEMS if workers == 1 else workers * 2400
+    if not isinstance(groups, dict) or not 1 <= len(groups) <= capacity:
         raise ValueError("invalid groups")
     result = []
     for name, codes in groups.items():
@@ -37,7 +40,7 @@ def expand_groups(groups):
             if not isinstance(code, str) or not code:
                 raise ValueError("invalid key")
             key = url(name, code)
-            if target(key) != (name, code) or len(result) >= MAX_ITEMS:
+            if target(key) != (name, code) or len(result) >= capacity:
                 raise ValueError("invalid size or key")
             result.append(key)
     unique(result)  # reject a shared key across authors before any request

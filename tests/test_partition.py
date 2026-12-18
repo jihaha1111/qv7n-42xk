@@ -111,3 +111,38 @@ def test_control_read_recovers_without_extra_work(monkeypatch):
     reader.calls = 50
     assert not reader._admit() and reader.calls == 50 and reader.halt == "signal_error"
     assert waited == [2, 2, 6]
+
+
+def test_large_manifests_are_scoped_and_independently_verified():
+    from collector.partition import packed, unpack
+
+    groups = {
+        "demo1": [f"q{i:06}" for i in range(3911)],
+        "demo2": [f"q{i:06}" for i in range(3911, 6451)],
+    }
+    with pytest.raises(ValueError):
+        expand_groups(groups)
+    hashes, parts = packed(groups, 8)
+    keys = expand_groups(groups, workers=8)
+    for i, raw in enumerate(parts):
+        assert expand_groups(unpack(i, 8, hashes, raw)) == keys[i::8]
+    with pytest.raises(ValueError):
+        unpack(0, 8, hashes, parts[1])
+    with pytest.raises(ValueError):
+        unpack(0, 8, hashes, parts[0] + b" ")
+    with pytest.raises(ValueError):
+        packed({**groups, "demo3": ["q000000"]}, 8)
+    with pytest.raises(ValueError):
+        packed(groups, 2)
+
+
+def test_large_selection_boundaries():
+    from collector.partition import packed, unpack
+
+    groups = {"demo1": [f"a{i:010}" for i in range(48000)]}
+    hashes, parts = packed(groups, 20)
+    assert len(hashes) == 20 and len(set(hashes)) == 20
+    assert all(len(unpack(i, 20, hashes, r)["demo1"]) == 2400 for i, r in enumerate(parts))
+    groups["demo1"].append("a1000000000")
+    with pytest.raises(ValueError):
+        packed(groups, 20)

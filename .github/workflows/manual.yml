@@ -53,6 +53,7 @@ jobs:
           TASK: ${{ inputs.task }}
           HOST_CLASS: ${{ runner.environment }}
           BATCH_SPEC: ${{ secrets.BATCH_SPEC }}
+          SLOT_INPUT: ${{ inputs.task == 'batch' && inputs.width != '1' && secrets[format('SLOT_INPUT_{0}', matrix.slot)] || '' }}
         run: .venv/bin/python -m collector.run
       - name: Transfer
         if: always() && !cancelled()

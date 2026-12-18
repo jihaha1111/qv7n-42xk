@@ -134,6 +134,10 @@ def main():
     if int(config["expires"]) < time.time():
         raise ValueError("expired")
     mode = config["mode"]
+    if os.getenv("SUPPLIED_ONLY") == "1" and (
+        mode != "discovery" or not isinstance(config.get("provided"), dict)
+    ):
+        raise ValueError("missing input")
     if mode not in ("verify", "profile", "views", "discovery", "batch"):
         raise ValueError("invalid mode")
     output = Path(os.environ["RUNNER_TEMP"]) / "envelope.bin"
