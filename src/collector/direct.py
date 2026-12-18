@@ -116,6 +116,8 @@ class Reader:
         self.clock = clock
         self.sleep = sleep
         self.start = self.clock()
+        self.spacing = None
+        self.next_start = self.start
         self.local = threading.local()
         self.halt = None
         self.calls = 0
@@ -129,14 +131,29 @@ class Reader:
             self.volume["wire_bytes"] += wire
             self.volume["expanded_bytes"] += expanded
 
+    def _admit(self):
+        # Never keep the state lock while waiting. A peer may have to stop us.
+        while True:
+            with self.lock:
+                now = self.clock()
+                if now - self.start > 2480 and self.halt is None:
+                    self.halt = "time_budget"
+                if self.halt:
+                    return False
+                due = getattr(self.local, "available", now)
+                if self.spacing is not None:
+                    due = max(self.next_start, due)
+                if now >= due:
+                    if self.spacing is not None:
+                        self.next_start = now + self.spacing
+                        self.local.available = now + self.interval
+                    self.calls += 1
+                    return True
+            self.sleep(due - now)
+
     def read(self, key):
-        self.sleep(max(0, getattr(self.local, "available", 0) - self.clock()))
-        with self.lock:
-            if self.clock() - self.start > 2480 and self.halt is None:
-                self.halt = "time_budget"
-            if self.halt:
-                return {"status": "not_attempted"}
-            self.calls += 1
+        if not self._admit():
+            return {"status": "not_attempted"}
         try:
             response = self.fetch(key)
             with self.lock:
@@ -147,7 +164,8 @@ class Reader:
         except (ValueError, RecursionError, UnicodeError):
             row = {"status": "reader_error"}
         finally:
-            self.local.available = self.clock() + self.interval
+            if self.spacing is None:
+                self.local.available = self.clock() + self.interval
         with self.lock:
             state = row["status"]
             if state == "mismatch":
@@ -172,15 +190,21 @@ def process(config, save, reader=None):
     parallel = config.get("parallel", 1)
     if type(parallel) is not int or not 1 <= parallel <= PARALLEL:
         raise ValueError("invalid parallelism")
+    spread = config.get("spread", False)
+    if type(spread) is not bool:
+        raise ValueError("invalid pacing option")
     if reader is None:
         require_hosted()
         reader = Reader()
+    # The optional schedule counts time already spent waiting for a reply.
+    # Keep the per-worker ceiling and spread starts evenly across workers.
+    reader.spacing = reader.interval / parallel if spread else None
     base = dict(mode="batch", run=os.environ["GITHUB_RUN_ID"], version=os.environ["GITHUB_SHA"])
 
     def checkpoint(rows, report=None):
         final = report is not None
         counts = dict(Counter(x["status"] for x in rows))
-        data = dict(readings=rows, status=counts, http=dict(reader.codes))
+        data = dict(readings=rows, status=counts, http=dict(reader.codes), spread=spread)
         if final:
             data["issues"] = dict(reader.issues)
             data["volume"] = dict(reader.volume)

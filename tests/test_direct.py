@@ -280,3 +280,70 @@ def test_compressed_page_count_and_zero_are_preserved(monkeypatch):
     volume = final["data"]["volume"]
     assert volume["gzip"] == 1 and volume["wire_bytes"] < volume["expanded_bytes"]
     assert final["requests"] == 1 and final["data"]["readings"][0]["views"] == 0
+
+
+def test_opt_in_pacing_reuses_response_time_without_bursts():
+    import threading
+
+    t = [0.0]
+    starts = []
+
+    def sleep(seconds):
+        t[0] += seconds
+
+    def mock(key):
+        starts.append(t[0])
+        sleep(0.75)
+        return 200, key, doc(dict(post(0), public_view_count=1))
+
+    reader = Reader(mock, clock=lambda: t[0], sleep=sleep)
+    for _ in range(3):
+        reader.read(KEY)
+    assert starts == [0.0, 1.75, 3.5]
+    t[0] = 0.0
+    starts.clear()
+    r = Reader(mock, clock=lambda: t[0], sleep=sleep)
+    r.spacing = 0.5
+    for _ in range(3):
+        r.read(KEY)
+    assert starts == [0.0, 1.0, 2.0]
+    # Simulate two fresh workers after an idle stretch: no catch-up burst.
+    sleep(10)
+    workers = [threading.local(), threading.local()]
+    known = []
+    for k in [0, 1, 0, 1]:
+        r.local = workers[k]
+        assert r._admit()
+        known.append(t[0])
+    assert known == [12.75, 13.25, 13.75, 14.25]
+
+
+def test_waiting_worker_rechecks_halt_before_network():
+    def wait(seconds):
+        assert seconds > 0
+        with reader.lock:
+            reader.halt = "rate_limited"
+
+    reader = Reader(lambda _: pytest.fail("sent after stop"), clock=lambda: 0, sleep=wait)
+    reader.spacing = 0.5
+    reader.next_start = 0.5
+    assert reader.read(KEY) == {"status": "not_attempted"}
+    assert not reader.calls
+
+
+def test_pacing_option_and_elapsed_budget(monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_SHA", "abc")
+    config = dict(groups={OWNER: ["S00000"]}, parallel=2)
+    now = [0]
+    reader = Reader(lambda _: pytest.fail("late request"), clock=lambda: now[0])
+    for invalid in (1, "yes", None):
+        with pytest.raises(ValueError):
+            process(dict(config, spread=invalid), lambda _: None, reader)
+    now[0] = 2500
+    events = []
+    process(dict(config, spread=True), events.append, reader)
+    r = events[-1]
+    assert r["halt"] == "time_budget" and r["requests"] == 0
+    assert r["data"]["spread"] is True and reader.spacing == 0.5
+    assert r["data"]["status"] == {"not_attempted": 1}
