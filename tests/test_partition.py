@@ -75,3 +75,15 @@ def test_peer_stops(monkeypatch):
     reader = Cooperative(fake, interval=0)
     reader.calls = 25
     assert not reader._admit() and reader.halt == "peer_stop" and reader.calls == 25
+
+
+def test_network_marker_is_scoped_to_this_run_and_never_a_literal():
+    from collector.partition import marker
+
+    sample = b"1.1.1.1"
+    m = marker(sample, "ab" * 32)
+    assert len(m) == 64 and "." not in m
+    assert m == marker(sample + b"\n", "ab" * 32) and m != marker(sample, "ba" * 32)
+    for invalid in (b"", b"127.0.0.1", b"invalid", b"192.168.1.2"):
+        with pytest.raises(ValueError):
+            marker(invalid, "ab" * 32)

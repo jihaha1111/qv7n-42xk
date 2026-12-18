@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
+import http.client
+import ipaddress
 import json
 import os
 import subprocess
@@ -49,6 +52,30 @@ class Cooperative(Reader):
         return super()._admit()
 
 
+def marker(raw, salt):
+    value = ipaddress.ip_address(raw.strip().decode("ascii"))
+    if not value.is_global:
+        raise ValueError("not an external address")
+    return hmac.digest(bytes.fromhex(salt), value.packed, "sha256").hex()
+
+
+def network_marker(salt):
+    from .browser import require_hosted
+
+    require_hosted()
+    conn = http.client.HTTPSConnection("api.ipify.org", timeout=5)
+    try:
+        conn.request("GET", "/", headers={"Accept": "text/plain"})
+        response = conn.getresponse()
+        if response.status == 200:
+            return marker(response.read(64), salt)
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+    return None
+
+
 def shard(config, save, index, count, reader=None):
     if (
         config.get("width") != count
@@ -57,15 +84,17 @@ def shard(config, save, index, count, reader=None):
     ):
         raise ValueError("unapproved pool")
     groups = split_keys(config["groups"], count, index)
+    network = None
     if reader is None:
         from .browser import require_hosted
 
         require_hosted()
+        network = network_marker(config["public"])
         time.sleep(index / count)
         reader = Cooperative()
 
     def emit(r):
-        save(dict(r, width=count, index=index))
+        save(dict(r, width=count, index=index, network=network))
 
     process(dict(config, groups=groups), emit, reader)
     return reader.halt
@@ -86,6 +115,7 @@ def combine(groups, parts):
     attempts = 0
     duration = 0
     stops = []
+    located = [r["network"] for r in ordered if r.get("network")]
     for i, p in enumerate(ordered):
         keys = expected[i::n]
         d = p["data"]
@@ -139,6 +169,9 @@ def combine(groups, parts):
         completed=True,
         width=n,
         elapsed=duration,
+        network=dict(
+            checked=len(located), distinct=len(set(located)), unavailable=n - len(located)
+        ),
         requests=attempts,
         responses=sum(http.values()),
         halt=stop,
