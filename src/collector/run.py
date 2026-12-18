@@ -134,6 +134,12 @@ def main():
     if int(config["expires"]) < time.time():
         raise ValueError("expired")
     mode = config["mode"]
+    if os.getenv("LISTINGS_ONLY") == "1" and (
+        mode != "discovery"
+        or config.get("listings_only") is not True
+        or config.get("provided") is not None
+    ):
+        raise ValueError("listing input required")
     if os.getenv("SUPPLIED_ONLY") == "1" and (
         mode != "discovery" or not isinstance(config.get("provided"), dict)
     ):
