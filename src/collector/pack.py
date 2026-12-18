@@ -114,6 +114,7 @@ def prepare(cfg, root, job):
         **state,
         recipient=bytes(private.public_key).hex(),
         items=[],
+        input_sizes=[],
         rows=[],
         errors=Counter(),
         http=Counter(),
@@ -154,6 +155,7 @@ def prepare(cfg, root, job):
                         base = Path(tmp)
                         raw = base / "original"
                         read_public(source, raw)
+                        input_size = raw.stat().st_size
                         result_file, attrs = compress(raw, base)
                         require(kind == attrs["kind"], "type")
                         with lock:
@@ -163,6 +165,7 @@ def prepare(cfg, root, job):
                             report["items"].append(
                                 dict(user=user, code=code, slot=slot, origin=origin, **attrs)
                             )
+                            report["input_sizes"].append(input_size)
                         result["saved"] += 1
                 except MediaIssue as exc:
                     why = str(exc)

@@ -98,6 +98,10 @@ def test_no_stored_source_or_body(tmp_path, monkeypatch):
         and b"caption" not in packet
         and SRC.encode() not in packet
     )
+    record_sizes = json.loads(packet)
+    assert record_sizes["input_sizes"] == [8]
+    assert record_sizes["items"][0]["bytes"] == 90
+    assert "input_sizes" not in record_sizes["items"][0]
     assert all(b"original" not in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
 
 
