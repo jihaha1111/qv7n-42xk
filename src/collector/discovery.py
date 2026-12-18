@@ -139,6 +139,25 @@ class Page:
     more: bool = False
     state: str = "ok"
     unresolved: int = 0
+    hints: dict = field(default_factory=dict, repr=False)
+
+
+def listing_signals(hints, name, rules):
+    if not hints:
+        return []
+    results = []
+    for hint in hints:
+        if hint.get("user") != name:
+            return []
+        label, tags, _ = evidence(hint, rules)
+        if "ambiguous" in tags or "other" in tags:
+            return []
+        # Do not combine weak evidence across different cards.
+        if label == "confirmed" and (
+            ("name" in tags and ("bio" in tags or "id" in tags)) or ("bio" in tags and "id" in tags)
+        ):
+            results.append(tags)
+    return max(results, key=len, default=[])
 
 
 GATES = {"reader_error", "time_budget", "blocked", "challenge", "consent", "login", "rate_limited"}
@@ -154,7 +173,8 @@ def explore(config, search, load, save=lambda _r: None):
     max_pages = config["pages"]
     max_new = config["profiles"]
     listings = config.get("listings_only", False)
-    if type(listings) is not bool:
+    first = config.get("visible_cards", False)
+    if type(first) is not bool or type(listings) is not bool:
         raise ValueError("invalid scope")
     if not 1 <= max_pages <= 100 or not 1 <= max_new <= 400 or not 1 <= len(seeds) <= max_pages:
         raise ValueError("budget")
@@ -265,12 +285,18 @@ def explore(config, search, load, save=lambda _r: None):
             if len(found) >= max_new:
                 return stop("profile_budget")
             name = waiting[0]
-            row = {"user": name, "status": "unverified"} if listings else load(name)
+            signals = listing_signals(data.hints.get(name), name, rules) if first else []
+            if signals:
+                row = {"user": name, "status": "listing"}
+            else:
+                row = {"user": name, "status": "unverified"} if listings else load(name)
             state = row.get("status", "ok")
             if row.get("user") != name:
                 state = "mismatch"
                 row = {"status": state}
             label, tags, topics = evidence(row, rules)
+            if signals:
+                label, tags, topics = "confirmed", signals, []
             found[name] = {
                 "label": label,
                 "basis": tags,
@@ -279,6 +305,15 @@ def explore(config, search, load, save=lambda _r: None):
                 "checked_at": row.get("checked_at"),
                 "originals": sum(p.get("kind") == "original" for p in row.get("posts", [])),
             }
+            if row.get("surface") in (
+                "invitation",
+                "visible",
+                "dialog",
+                "not_visible",
+                "restricted",
+                "unknown",
+            ):
+                found[name]["surface"] = row["surface"]
             waiting.pop(0)
             stats["added"] += 1
             if label == "confirmed":

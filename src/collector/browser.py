@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from .discovery import GATES, Page, destination
 from .model import NUMBER, handle, parse_number, target, url
 from .parse import metrics, profile
+from .surface import PUBLIC_HEADER, result_hint, visible_record
 
 
 def require_hosted():
@@ -142,7 +143,16 @@ RESULTS = r"""() => {
     if(labels.size>1){diag.conflicts++;rows.push({href:'',user:null});continue}
     if(labels.size)diag.attributed++
     else diag.unresolved++
-    rows.push({href:direct.length?direct[0].origin+direct[0].pathname:'',user:[...labels][0]||null})
+    const row={href:direct.length?direct[0].origin+direct[0].pathname:'',user:[...labels][0]||null}
+    if(row.user && /\(@[a-zA-Z0-9_.]{1,30}\)\s*$/.test(title)){
+        const badge=source.match(/(?:\bthreads|스레드|쓰레드)\s*[·•∙⋅‧・]\s*@?([a-zA-Z0-9_.]{1,30})(?=\s|$|[·•])/i)
+        const snippet=[...box.querySelectorAll('.VwiC3b,.IsZvec,[data-sncf],.s3v9rd')].find(el=>shown(el)&&!el.contains(h)&&!a.contains(el))
+        row.title=title.slice(0,180)
+        row.paired=badge?.[1]?.toLowerCase()===row.user
+        row.excerpt=clean(snippet?.innerText).slice(0,480)
+        row.post=direct.some(u=>u.pathname.includes('/post/'))||/(?:^|\s)(?:좋아요|likes?|replies|답글)\s*[\d,]+/i.test(source)
+    }
+    rows.push(row)
  }
  const next=[...document.querySelectorAll('a[href]')].find(a=>shown(a)&&(a.id==='pnnext'||a.rel==='next'||/^(next|next page|다음|다음 페이지)$/i.test(clean(a.getAttribute('aria-label')||a.innerText))))
  return {rows,next:next?.href,empty,diag}
@@ -210,7 +220,7 @@ class Browser:
         self.calls += 1
         return None
 
-    def open(self, link):
+    def open(self, link, *, public_header=False):
         target(link)
         if state := self._begin():
             return state
@@ -227,7 +237,30 @@ class Browser:
             challenge = page.locator(
                 '#captcha-form:visible, .g-recaptcha:visible, iframe[src*="recaptcha"]:visible'
             ).count()
-            state = status_of(page.url, response.status if response else None, text, challenge)
+            code = response.status if response else None
+            state = status_of(page.url, code, text, challenge)
+            if public_header and state in ("ok", "login"):
+                # Only a matching public document may expose a header beside an invitation.
+                # Dedicated sign-in URLs, controls covering the page and challenges always stop.
+                try:
+                    same = target(page.url) == target(link)
+                except ValueError:
+                    same = False
+                if (
+                    same
+                    and code == 200
+                    and not re.search(
+                        r"this profile is private|비공개 프로필|비공개 계정", text, re.I
+                    )
+                ):
+                    self.header = page.evaluate(PUBLIC_HEADER, target(link)[0])
+                    if self.header.get("state") == "visible":
+                        self.invite = state == "login"
+                        state = "ok"
+                    elif self.header.get("state") == "dialog" and re.search(
+                        r"log in|sign up|로그인|가입", text, re.I
+                    ):
+                        state = "login"
             if state in GATES:
                 self.halt = state
             if self.halt:
@@ -295,6 +328,7 @@ class Browser:
         if not doc:
             return Page(state="no_region")
         names = []
+        hints = {}
         missing = 0
         for row in doc["rows"]:
             name = destination(row["href"])
@@ -305,13 +339,35 @@ class Browser:
                     missing += 1
                     continue
             names.append(name)
+            if hint := result_hint(row, name):
+                hints.setdefault(name, []).append(hint)
         more = doc.get("next")
         available = bool(more and more not in self.visited and next_result(more, query))
         if available:
             self.pages[(query, number + 1)] = more
         return Page(
-            names, available, "ok" if names else "empty" if doc["empty"] else "unresolved", missing
+            names,
+            available,
+            "ok" if names else "empty" if doc["empty"] else "unresolved",
+            missing,
+            hints,
         )
+
+    def visible(self, name):
+        name = handle(name)
+        self.header = {}
+        self.invite = False
+        state = self.open(url(name), public_header=True)
+        row = (
+            visible_record(self.header, name) if state == "ok" else {"user": name, "status": state}
+        )
+        row["checked_at"] = int(time.time())
+        row["surface"] = (
+            "invitation"
+            if self.invite
+            else self.header.get("state", "restricted" if state in GATES else "unknown")
+        )
+        return row
 
     def load(self, name):
         name = handle(name)

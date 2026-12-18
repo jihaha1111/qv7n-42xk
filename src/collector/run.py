@@ -120,7 +120,8 @@ def execute(config, mode, save):
             )
 
         if mode == "discovery":
-            result = explore(config, client.search, client.load, record)
+            loader = client.visible if config.get("visible_only") is True else client.load
+            result = explore(config, client.search, loader, record)
         else:
             result = check(config, client, mode, record)
         record(result, True)
