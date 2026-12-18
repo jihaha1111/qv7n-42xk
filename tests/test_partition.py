@@ -1,0 +1,77 @@
+import copy
+
+import pytest
+
+from collector.direct import Reader, expand_groups
+from collector.model import target
+from collector.partition import Cooperative, combine, shard, split_keys
+from collector.sample import doc
+
+
+@pytest.mark.parametrize("width", [1, 4, 8, 10, 16, 18, 19, 20])
+def test_units_disjoint_and_complete(width):
+    groups = {
+        "demo01": [f"p{i}" for i in range(100, 1241)],
+        "demo02": [f"q{i}" for i in range(101, 1459)],
+    }
+    keys = expand_groups(groups)
+    assert len(keys) == 2499
+    for i in range(width):
+        assert expand_groups(split_keys(groups, width, i)) == keys[i::width]
+    with pytest.raises(ValueError):
+        split_keys({"demo01": ["123"], "demo02": ["123"]}, 2, 0)
+    with pytest.raises(ValueError):
+        split_keys(groups, 21, 1)
+    with pytest.raises(ValueError):
+        split_keys(groups, width, width)
+
+
+def fake(key):
+    user, code = target(key)
+    return 200, key, doc(dict(user={"username": user}, code=code, public_view_count=int(code[1:])))
+
+
+def test_integrity_and_stops(monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "101")
+    monkeypatch.setenv("GITHUB_SHA", "demo")
+    groups = {
+        "demo01": [f"p{i}" for i in range(100, 211)],
+        "demo02": [f"q{i}" for i in range(101, 150)],
+    }
+    cfg = dict(groups=groups, width=20, parallel=1, spread=True)
+    bundles = []
+    for i in range(20):
+        results = []
+        shard(cfg, results.append, i, 20, Reader(fake, interval=0))
+        bundles.append(results[-1])
+    r = combine(groups, bundles[::-1])
+    assert [x["url"] for x in r["data"]["readings"]] == expand_groups(groups)
+    assert r["data"]["status"] == {"ok": 160}
+    assert not r["halt"] and r["requests"] == 160
+    for k in ["index", "run", "version", "width", "requests", "completed"]:
+        bad = copy.deepcopy(bundles)
+        bad[2][k] = 0
+        with pytest.raises(ValueError):
+            combine(groups, bad)
+    with pytest.raises(ValueError):
+        combine(groups, bundles[:-1])
+    calls = []
+
+    def blocked(key):
+        calls.append(key)
+        return 429, key, ""
+
+    results = []
+    assert shard(cfg, results.append, 3, 20, Reader(blocked, interval=0)) == "rate_limited"
+    assert len(calls) == 1
+    bundles[3] = results[-1]
+    stopped = combine(groups, bundles)
+    assert stopped["halt"] == "rate_limited" and stopped["requests"] == 153
+    assert stopped["data"]["status"]["not_attempted"] == 7
+
+
+def test_peer_stops(monkeypatch):
+    monkeypatch.setattr("collector.partition.signalled", lambda: True)
+    reader = Cooperative(fake, interval=0)
+    reader.calls = 25
+    assert not reader._admit() and reader.halt == "peer_stop" and reader.calls == 25

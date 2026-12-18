@@ -6,7 +6,12 @@ on:
         type: choice
         required: true
         options: [verify, profile, views, discovery, batch]
+      width:
+        type: choice
+        options: ['1','4','8','10','16','18','19','20']
+        default: '1'
 permissions:
+  actions: read
   contents: read
 concurrency:
   group: manual-single
@@ -15,6 +20,11 @@ jobs:
   validate:
     if: github.actor == github.repository_owner && github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        slot: ${{ fromJSON(inputs.task == 'batch' && inputs.width == '20' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]' || inputs.task == 'batch' && inputs.width == '19' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]' || inputs.task == 'batch' && inputs.width == '18' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]' || inputs.task == 'batch' && inputs.width == '16' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || inputs.task == 'batch' && inputs.width == '10' && '[0,1,2,3,4,5,6,7,8,9]' || inputs.task == 'batch' && inputs.width == '8' && '[0,1,2,3,4,5,6,7]' || inputs.task == 'batch' && inputs.width == '4' && '[0,1,2,3]' || '[0]') }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -35,7 +45,11 @@ jobs:
           uv sync --frozen --project providers/listing
           providers/listing/.venv/bin/python -m patchright install chromium
       - name: Run
+        id: execute
         env:
+          WIDTH: ${{ inputs.task == 'batch' && inputs.width || '1' }}
+          SLOT: ${{ matrix.slot }}
+          GH_TOKEN: ${{ inputs.task == 'batch' && inputs.width != '1' && github.token || '' }}
           TASK: ${{ inputs.task }}
           HOST_CLASS: ${{ runner.environment }}
           BATCH_SPEC: ${{ secrets.BATCH_SPEC }}
@@ -44,7 +58,7 @@ jobs:
         if: always() && !cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: envelope
+          name: ${{ inputs.task == 'batch' && inputs.width != '1' && format('{0}-{1}', steps.execute.outputs.halt == '1' && 'halt' || 'part', matrix.slot) || 'envelope' }}
           path: ${{ runner.temp }}/envelope.bin
           retention-days: 1
           if-no-files-found: error

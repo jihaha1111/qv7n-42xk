@@ -144,7 +144,18 @@ def main():
     if mode == "batch":
         from .direct import process
 
-        process(config, save)
+        width = int(os.environ.get("WIDTH", "1"))
+        if width != config.get("width", 1):
+            raise ValueError("input width mismatch")
+        if width == 1:
+            process(config, save)
+        else:
+            from .partition import shard
+
+            halt = shard(config, save, int(os.environ["SLOT"]), width)
+            if halt and halt != "reader_error":
+                with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                    print("halt=1", file=out)
     else:
         execute(config, mode, save)
 
