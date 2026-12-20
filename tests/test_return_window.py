@@ -77,3 +77,27 @@ def test_missing_or_wrong_response_has_a_bounded_wait(tmp_path, peer, available,
         pack.lookup(out, "reply-" + job, job)
     assert clock.seconds == 1200 and clock.reads == 0
     assert not out.exists()
+
+
+@pytest.mark.parametrize("available,received", [(1500, True), (2200, False)])
+def test_wide_channel_is_bounded(tmp_path, peer, available, received):
+    clock, job = peer
+    clock.available = available
+    out = tmp_path / "received"
+    if received:
+        pack.lookup(out, "reply-" + job, job, wide=True)
+        assert clock.seconds >= available and clock.reads == 1
+    else:
+        with pytest.raises(TimeoutError):
+            pack.lookup(out, "reply-" + job, job, wide=True)
+        assert clock.seconds == 2100 and clock.reads == 0
+    assert out.exists() == received
+
+
+def test_distinct_channels():
+    from pathlib import Path
+
+    data = (Path(__file__).parents[1] / ".github/workflows/package.yml").read_text()
+    assert "options: [" + ",".join(repr(str(i)) for i in range(19)) + "]" in data
+    assert "group: package-${{ inputs.track }}" in data
+    assert "secrets[format('PACK_REQUEST_{0}', inputs.track)]" in data

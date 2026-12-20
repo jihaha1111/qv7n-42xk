@@ -52,7 +52,7 @@ def decode_packet(packet, private, job):
     return item
 
 
-def lookup(output, name, job):
+def lookup(output, name, job, *, wide=False):
     """Only accept an artifact of our peer workflow, matching owner, commit and run."""
     require_hosted()
     require(re.fullmatch("reply-[a-f0-9]{32}", name) and name == "reply-" + job)
@@ -65,7 +65,7 @@ def lookup(output, name, job):
 
     # Several peers share one return channel. Give a slow peer time to
     # finish without re-running the initial stage or prolonging any grant.
-    end = time.monotonic() + 1200
+    end = time.monotonic() + (2100 if wide else 1200)
     while time.monotonic() < end:
         try:
             arts = json.loads(fetch("artifacts?per_page=3&name=" + name))["artifacts"]
@@ -231,6 +231,7 @@ def prepare(cfg, root, job):
         json.dumps(
             dict(
                 public=cfg["public"],
+                wide=cfg.get("wide") is True,
                 **state,
                 items=report["items"],
                 bucket=cfg["bucket"],
@@ -296,8 +297,9 @@ def main(command):
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print("pending=" + str(int(pending)), file=out)
     elif command == "wait":
-        job = json.loads((root / "state").read_text())["job"]
-        lookup(root / "answer.bin", "reply-" + job, job)
+        state = json.loads((root / "state").read_text())
+        job = state["job"]
+        lookup(root / "answer.bin", "reply-" + job, job, wide=state.get("wide") is True)
     elif command == "send":
         send(root)
     else:
