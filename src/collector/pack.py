@@ -28,6 +28,7 @@ from .direct import read_once
 from .discovery import GATES
 from .envelope import publish
 from .model import url
+from .pause import PauseCheck
 from .selection import plan, select
 
 
@@ -135,6 +136,7 @@ def prepare(cfg, root, job):
         observed=Counter(),
         halt=None,
     )
+    guard = PauseCheck(cfg["group"]) if cfg.get("group") else None
     next_read = 0
     started = time.monotonic()
 
@@ -142,6 +144,13 @@ def prepare(cfg, root, job):
         with lock:
             stop.set()
             report["halt"] = report["halt"] or reason
+
+    def paused():
+        if not stop.is_set() and guard:
+            reason = guard.check()
+            if reason:
+                halt(reason)
+        return stop.is_set()
 
     def read_one(row):
         nonlocal next_read
@@ -152,7 +161,9 @@ def prepare(cfg, root, job):
                 halt("resource")
             if stop.wait(max(0, next_read - time.monotonic())):
                 return result
-            next_read = time.monotonic() + 0.65
+            if paused():
+                return result
+            next_read = time.monotonic() + (max(1, cfg["width"] / 2.5) if guard else 0.65)
         try:
             status, loc, html = read_once(url(user, code))
             with lock:
@@ -162,7 +173,7 @@ def prepare(cfg, root, job):
             if reason in GATES or status in (401, 403, 429) or status >= 500:
                 halt(reason)
             for slot, (kind, source, origin) in items.items():
-                if stop.is_set():
+                if paused():
                     break
                 try:
                     with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -222,6 +233,10 @@ def prepare(cfg, root, job):
 
     with cf.ThreadPoolExecutor(max_workers=2) as executor:
         report["rows"] = list(executor.map(read_one, entries))
+    if guard and report["halt"] in ("rate_limited", "http_429"):
+        (root / "hold").write_text("1")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print("notice=" + guard.name, file=out)
     report["observed"].update(x["status"] for x in report["rows"])
     report["elapsed"] = round(time.monotonic() - started, 2)
     publish(report, cfg["public"], root / "request.bin")
