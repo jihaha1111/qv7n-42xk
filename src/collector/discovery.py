@@ -357,6 +357,9 @@ def walk(config, search, save, *, clock=time.monotonic):
     salt = config["salt"]
     if len(bytes.fromhex(salt)) != 32:
         raise ValueError("invalid input")
+    capture = config.get("capture_page")
+    if capture is not None and (type(capture) is not int or capture < 1):
+        raise ValueError("invalid capture page")
     limit = clock() + 24 * 60
     rows = []
     result = {"pages": rows, "stop": "in_progress"}
@@ -377,6 +380,9 @@ def walk(config, search, save, *, clock=time.monotonic):
         )
         if not page.more:
             result["stop"] = page.end or ("empty" if page.state == "empty" else "no_next")
+            return result
+        if number == capture:
+            result["stop"] = "capture_limit"
             return result
         save(result)
     result["stop"] = "time_budget"

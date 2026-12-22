@@ -123,6 +123,7 @@ def execute(config, mode, save):
             if os.getenv("LISTINGS_ONLY") != "1":
                 raise ValueError("stream requires listing job")
             client.positions = set()
+            client.capture_page = config.get("capture_page")
             result = walk(config, client.search, record)
         elif mode == "discovery":
             loader = client.visible if config.get("visible_only") is True else client.load

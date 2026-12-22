@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from importlib.metadata import version
@@ -16,7 +18,7 @@ from .discovery import GATES
 VERSION = "0.4.9"
 
 
-def invoke(link, query, *, fixture=None):
+def invoke(link, query, *, fixture=None, capture=False):
     require_hosted()
     if not next_result(link, query):
         raise ValueError("invalid search location")
@@ -30,7 +32,9 @@ def invoke(link, query, *, fixture=None):
     try:
         reply = subprocess.run(
             [str(python), "-m", "collector.listing"],
-            input=json.dumps(dict(link=link, query=query, fixture=fixture)).encode(),
+            input=json.dumps(
+                dict(link=link, query=query, fixture=fixture, capture=capture)
+            ).encode(),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=55,
@@ -51,7 +55,50 @@ def fixture_enabled():
     )
 
 
-def read(link, query, fixture=None):
+def capture_view(page, query):
+    """Render only the visible search viewport. No raw location, source, or profile content."""
+    if not next_result(page.url, query):
+        return {"diagnostic": {"location_changed": True}}
+    hidden = page.locator(
+        "#search:visible, #rso:visible, #rhs:visible, [data-snhf]:visible, "
+        "iframe:visible, #footcnt:visible, input[type=password]:visible, "
+        "[data-email]:visible, [data-account-index]:visible, [data-ved] h3:visible"
+    )
+    sensitive = page.get_by_text(
+        re.compile(
+            r"@|https?://|(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{2,4}:[0-9a-f:]{5,}|\d[\d -]{8,}\d", re.I
+        )
+    )
+    frame = page.screenshot(
+        type="png",
+        full_page=False,
+        timeout=7000,
+        scale="css",
+        mask=[hidden, sensitive],
+        mask_color="#394150",
+    )
+    result = {"viewport": base64.b64encode(frame).decode("ascii")}
+    try:
+        result["diagnostic"] = page.evaluate(r"""() => {
+          const text = document.body.innerText
+          const links = [...document.querySelectorAll("a[href]")]
+          return {
+            text_length: text.trim().length,
+            script_notice: /javascript|자바스크립트/i.test(text),
+            trouble_notice: /trouble accessing|액세스하는 데 문제|접속하는 데 문제|접속에 문제/i.test(text),
+            has_script_help: links.some(a => a.pathname.includes("enablejs")),
+            has_search_link: links.some(a => a.pathname === "/search"),
+            has_help_link: links.some(a => a.hostname === "support.google.com"),
+            has_form: !!document.querySelector("form"),
+            has_refresh: !!document.querySelector("meta[http-equiv=refresh i]")
+          }
+        }""")
+    except Exception:
+        result["diagnostic"] = {"unavailable": True}
+    return result
+
+
+def read(link, query, fixture=None, capture=False):
     require_hosted()
     if not next_result(link, query):
         raise ValueError("invalid search location")
@@ -99,6 +146,16 @@ def read(link, query, fixture=None):
         outcome["ready"] = True
 
     def observe(page):
+        try:
+            inspect_page(page)
+        finally:
+            if capture is True:
+                try:
+                    outcome.update(capture_view(page, query))
+                except Exception:
+                    outcome["diagnostic"] = {"capture_failed": True}
+
+    def inspect_page(page):
         if fixture is not None:
             outcome["observer"] = True
         if not outcome.get("ready") or outcome["state"] in GATES:

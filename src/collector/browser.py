@@ -165,6 +165,7 @@ class Browser:
         self.halt = None
         self.calls = 0
         self.listing_calls = []
+        self.capture_page = None
         self.requests = 0
         self.documents = 0
         self.responses = 0
@@ -285,7 +286,8 @@ class Browser:
             return state, None
         from .listing import invoke
 
-        result = invoke(link, query)
+        capture = self.capture_page == len(self.listing_calls) + 1
+        result = invoke(link, query, capture=capture)
         for metric in ("documents", "requests", "responses"):
             setattr(self, metric, getattr(self, metric) + result.get(metric, 0))
         self.listing_calls.append(
@@ -302,6 +304,8 @@ class Browser:
                     "http",
                     "reason",
                     "layout",
+                    "viewport",
+                    "diagnostic",
                 )
             }
         )
