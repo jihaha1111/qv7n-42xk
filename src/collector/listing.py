@@ -116,8 +116,40 @@ def read(link, query, fixture=None):
             state = "mismatch"
         if state == "ok":
             outcome["doc"] = page.evaluate(RESULTS)
+            if not outcome["doc"] and fixture is None:
+                # Observe the same document once more after delayed rendering, no navigation.
+                page.wait_for_timeout(3000)
+                if outcome["state"] in GATES:
+                    return
+                state = status_of(
+                    page.url,
+                    outcome["http"],
+                    page.locator("body").inner_text(timeout=4000),
+                    page.locator(
+                        '#captcha-form:visible, .g-recaptcha:visible, iframe[src*="recaptcha"]:visible'
+                    ).count(),
+                )
+                if state != "ok" or not next_result(page.url, query):
+                    outcome["state"] = state if state != "ok" else "mismatch"
+                    return
+                outcome["doc"] = page.evaluate(RESULTS)
             if outcome["doc"]:
                 outcome["layout"] = outcome["doc"].pop("diag", {})
+            else:
+                # Count only structural signals, never return text or a location.
+                outcome["layout"] = page.evaluate("""() => {
+                  const body = document.body.innerText
+                  return {
+                    headings: document.querySelectorAll("h3").length,
+                    anchors: document.querySelectorAll("a[href]").length,
+                    ready: document.readyState === "complete",
+                    blank: !body.trim(),
+                    omitted: /omitted some entries|일부 결과를 생략|유사한 항목은 생략/i.test(body),
+                    needs_script: /enable javascript|자바스크립트를 사용 설정/i.test(body),
+                    terminal: /no more results|더 이상 검색결과가 없/i.test(body),
+                    next: !!document.querySelector("#pnnext, a[rel=next]")
+                  }
+                }""")
         if outcome["state"] not in GATES:
             outcome["state"] = state
 

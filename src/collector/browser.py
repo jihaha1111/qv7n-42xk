@@ -170,6 +170,7 @@ class Browser:
         self.responses = 0
         self.pages = {}
         self.visited = set()
+        self.positions = None
         self.profile_cache = {}
         self.measure_cache = {}
         self.failures = 0
@@ -322,6 +323,9 @@ class Browser:
         if not link or link in self.visited:
             return Page(state="repeat")
         self.visited.add(link)
+        position = parse_qs(urlsplit(link).query).get("start", ["0"])[0]
+        if self.positions is not None and position.isdecimal():
+            self.positions.add((query, int(position)))
         state, doc = self._listing(link, query=query)
         if state != "ok":
             return Page(state=state)
@@ -342,7 +346,18 @@ class Browser:
             if hint := result_hint(row, name):
                 hints.setdefault(name, []).append(hint)
         more = doc.get("next")
-        available = bool(more and more not in self.visited and next_result(more, query))
+        end = ""
+        if more and not next_result(more, query):
+            end = "invalid_next"
+        elif more:
+            offset = parse_qs(urlsplit(more).query).get("start", [""])[0]
+            if more in self.visited or (
+                self.positions is not None
+                and offset.isdecimal()
+                and (query, int(offset)) in self.positions
+            ):
+                end = "repeat"
+        available = bool(more and not end)
         if available:
             self.pages[(query, number + 1)] = more
         return Page(
@@ -351,6 +366,7 @@ class Browser:
             "ok" if names else "empty" if doc["empty"] else "unresolved",
             missing,
             hints,
+            end,
         )
 
     def visible(self, name):

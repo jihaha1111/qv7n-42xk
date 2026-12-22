@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .batch import collect, journal
 from .browser import Browser, require_hosted
-from .discovery import explore
+from .discovery import explore, walk
 from .envelope import publish
 from .model import handle, url
 from .state import seed, snapshot
@@ -119,7 +119,12 @@ def execute(config, mode, save):
                 )
             )
 
-        if mode == "discovery":
+        if mode == "discovery" and config.get("walk") is True:
+            if os.getenv("LISTINGS_ONLY") != "1":
+                raise ValueError("stream requires listing job")
+            client.positions = set()
+            result = walk(config, client.search, record)
+        elif mode == "discovery":
             loader = client.visible if config.get("visible_only") is True else client.load
             result = explore(config, client.search, loader, record)
         else:

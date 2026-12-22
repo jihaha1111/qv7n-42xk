@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import math
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
@@ -140,6 +141,7 @@ class Page:
     state: str = "ok"
     unresolved: int = 0
     hints: dict = field(default_factory=dict, repr=False)
+    end: str = ""
 
 
 def listing_signals(hints, name, rules):
@@ -340,3 +342,42 @@ def explore(config, search, load, save=lambda _r: None):
         queue.sort(key=lambda pair: (not (pair[0] in seeds and pair[1] == 1), -scores[pair[0]]))
         snapshot()
     return stop("page_budget" if queue else "finished")
+
+
+def walk(config, search, save, *, clock=time.monotonic):
+    """One listing stream. Only per-run pseudonyms leave the reader, inside the sealed result."""
+    if (
+        config.get("listings_only") is not True
+        or config.get("provided") is not None
+        or config.get("expand") is not False
+        or len(config["queries"]) != 1
+        or not config["queries"][0].strip()
+    ):
+        raise ValueError("invalid stream scope")
+    salt = config["salt"]
+    if len(bytes.fromhex(salt)) != 32:
+        raise ValueError("invalid input")
+    limit = clock() + 24 * 60
+    rows = []
+    result = {"pages": rows, "stop": "in_progress"}
+    while clock() < limit:
+        number = len(rows) + 1
+        page = search(config["queries"][0], number)
+        if page.state == "time_budget":
+            break
+        entry = {"page": number, "state": page.state}
+        rows.append(entry)
+        if page.state not in ("ok", "empty"):
+            result["stop"] = page.state
+            return result
+        entry.update(
+            owners=[token(salt, n) for n in page.owners],
+            unresolved=page.unresolved,
+            more=page.more,
+        )
+        if not page.more:
+            result["stop"] = page.end or ("empty" if page.state == "empty" else "no_next")
+            return result
+        save(result)
+    result["stop"] = "time_budget"
+    return result
