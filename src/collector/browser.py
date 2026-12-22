@@ -287,6 +287,8 @@ class Browser:
         from .listing import invoke
 
         capture = self.capture_page == len(self.listing_calls) + 1
+        if self.capture_page and not capture:
+            capture = "terminal"
         result = invoke(link, query, capture=capture)
         for metric in ("documents", "requests", "responses"):
             setattr(self, metric, getattr(self, metric) + result.get(metric, 0))

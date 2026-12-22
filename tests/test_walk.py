@@ -142,4 +142,21 @@ def test_capture_requested_once(monkeypatch):
     client.capture_page = 4
     for _ in range(4):
         client._listing("", "")
-    assert flags == [False, False, False, True]
+    assert flags == ["terminal", "terminal", "terminal", True]
+
+
+def test_accept_only_displayed_adjacent_same_query_link():
+    from collector.listing import numbered_link
+
+    base = "https://www.google.com/search?q=word"
+    current = base + "&start=20"
+    nxt = base + "&start=30&hl=ko"
+    wrong = [
+        (current, "3"),
+        (base + "&start=40", "5"),
+        (nxt, "6"),
+        (nxt.replace("word", "other"), "4"),
+    ]
+    assert numbered_link(current, "word", wrong) is None
+    for label in ("4", "Page 4", "4페이지", "다음"):
+        assert numbered_link(current, "word", wrong + [(nxt, label)]) == nxt

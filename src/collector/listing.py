@@ -11,6 +11,7 @@ import subprocess
 import sys
 from importlib.metadata import version
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from .browser import RESULTS, next_result, require_hosted, status_of
 from .discovery import GATES
@@ -98,6 +99,28 @@ def capture_view(page, query):
     return result
 
 
+def numbered_link(current, query, links):
+    """Use only the next numbered anchor displayed by this document."""
+    position = parse_qs(urlsplit(current).query).get("start", ["0"])[0]
+    if not position.isdecimal() or len(position) > 6:
+        return None
+    offset = int(position)
+    for href, label in links:
+        if not next_result(href, query):
+            continue
+        start = parse_qs(urlsplit(href).query).get("start", [])
+        if start != [str(offset + 10)]:
+            continue
+        if label.strip() == str(offset // 10 + 2) or re.fullmatch(
+            r"(?i)(?:page\s*)?"
+            + str(offset // 10 + 2)
+            + r"(?:\s*페이지)?|다음(?: 페이지)?|next(?: page)?",
+            label.strip(),
+        ):
+            return href
+    return None
+
+
 def read(link, query, fixture=None, capture=False):
     require_hosted()
     if not next_result(link, query):
@@ -149,8 +172,12 @@ def read(link, query, fixture=None, capture=False):
         try:
             inspect_page(page)
         finally:
-            if capture is True:
+            doc = outcome.get("doc") or {}
+            terminal = capture == "terminal" and (not doc.get("next") or not doc.get("rows"))
+            if capture is True or terminal:
                 try:
+                    if terminal and doc.get("rows") and outcome["state"] == "ok":
+                        page.evaluate("window.scrollTo(0,document.body.scrollHeight)")
                     outcome.update(capture_view(page, query))
                 except Exception:
                     outcome["diagnostic"] = {"capture_failed": True}
@@ -192,6 +219,13 @@ def read(link, query, fixture=None, capture=False):
                 outcome["doc"] = page.evaluate(RESULTS)
             if outcome["doc"]:
                 outcome["layout"] = outcome["doc"].pop("diag", {})
+                if capture and not outcome["doc"].get("next") and outcome["doc"]["rows"]:
+                    anchors = page.evaluate("""() => Array.from(document.querySelectorAll("a[href]"))
+                        .filter(a => a.pathname === "/search" && a.getClientRects().length &&
+                            a.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))
+                        .map(a => [a.href, (a.innerText || a.getAttribute('aria-label') || '').trim()])""")
+                    outcome["doc"]["next"] = numbered_link(page.url, query, anchors)
+                    outcome["layout"]["numbered"] = bool(outcome["doc"]["next"])
             else:
                 # Count only structural signals, never return text or a location.
                 outcome["layout"] = page.evaluate("""() => {
