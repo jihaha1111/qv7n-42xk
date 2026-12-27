@@ -247,3 +247,49 @@ def test_other_author_in_a_secondary_container_does_not_block_a_verified_target(
     if job == P:
         (row,) = row["posts"]
     assert row["views"] == 0 and row["code"] == CODE
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "mime", ["", "application/json", "application/ld+json", "APPLICATION/JSON; charset=utf-8"]
+)
+@pytest.mark.parametrize("prefix", ["\ufeff", " \t\ufeff\n"])
+@pytest.mark.parametrize(
+    "message,reason",
+    [
+        ("login_required", "page_login"),
+        ("rate_limited", "page_limit"),
+        ("challenge_required", "page_auth"),
+    ],
+)
+def test_byte_order_mark_must_not_mask_a_gate(job, mime, prefix, message, reason):
+    body = json.dumps({"status": "fail", "message": message})
+    (row,) = run(job, page(job) + f'<script type="{mime}">{prefix}{body}</script>')
+    assert row["status"] == "limited" and row["stopReason"] == reason
+    assert row["httpStatus"] == 200
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("payload", ["not a document", "<broken>", "[", "false extra", "'invalid'"])
+def test_invalid_declared_data_block_is_not_evidence_of_access(job, payload):
+    (row,) = run(job, page(job) + script(payload))
+    assert row["status"] == "uncertain" and row["stopDetail"] == "html_invalid"
+    assert "posts" not in row and "views" not in row
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        '<script type="text/javascript">ordinaryCode()</script>',
+        '<script>var label = "login_required";</script>',
+        script(""),
+        script("null"),
+        script("123"),
+        script('"login_required"'),
+        script('\ufeff{"translations":{"message":"login_required"}}'),
+    ],
+)
+def test_ordinary_script_or_literal_does_not_imply_a_gate(job, extra):
+    first, second = run(job, page(job) + extra)
+    assert first["status"] == second["status"] == "ok"

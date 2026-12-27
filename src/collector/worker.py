@@ -268,10 +268,14 @@ class Page(Document):
 
     def handle_endtag(self, tag):
         if tag == self.mode == "script":
-            payload = "".join(self.buf).strip()
-            if payload.startswith(("{", "[")):
+            # A leading byte order mark must not conceal a failed JSON response.
+            # Empty scripts and ordinary application code are not page evidence.
+            payload = "".join(self.buf).strip().removeprefix("\ufeff").strip()
+            if payload and (self.structured or payload.startswith(("{", "["))):
                 try:
-                    self.scripts.append(json.loads(payload, object_pairs_hook=script_record))
+                    value = json.loads(payload, object_pairs_hook=script_record)
+                    if isinstance(value, (dict, list)):
+                        self.scripts.append(value)
                 except Unverified:
                     raise
                 except (ValueError, RecursionError):
