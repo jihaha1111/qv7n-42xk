@@ -1,0 +1,199 @@
+"""Keep independent proof of a count separate from script membership."""
+
+import json
+from datetime import UTC, datetime
+
+import pytest
+
+from collector import worker
+from collector.model import url
+
+USER, KEY, AT = "writer", "PostKey", 1_700_000_000
+LINK = url(USER, KEY)
+PROFILE = url(USER)
+OTHER = url("reader", "OtherKey")
+DATE = datetime.fromtimestamp(AT, UTC).isoformat()
+META = f'<link rel="canonical" href="{LINK}"><meta property="og:url" content="{LINK}">'
+POST = dict(
+    user=dict(username=USER, is_private=False),
+    code=KEY,
+    taken_at=AT,
+    caption=dict(text="Example body"),
+    text_post_app_info=dict(is_reply=False),
+)
+EXTRA = dict(POST, user=dict(username="reader"), code="OtherKey", caption=dict(text="Other"))
+JOB = dict(id="first", kind="views", user=USER, code=KEY, at=AT * 1000, slot=6)
+BYLINE = f'<a href="{PROFILE}">@{USER}</a><a href="{LINK}"><time datetime="{DATE}">now</time></a>'
+BODY = "<p>Example body</p>"
+COUNT = f'<a href="{LINK}"><span>120 views</span></a>'
+ARTICLE = f"<article>{BYLINE}{BODY}{COUNT}</article>"
+
+
+def read(content, posts=None, meta=META, job=JOB):
+    source = (
+        meta + content + "<script>" + json.dumps(POST if posts is None else posts) + "</script>"
+    )
+    (r,) = worker.run(dict(v=1, jobs=[job]), reader=lambda _: source, clock=lambda: AT + 6 * 3600)[
+        "results"
+    ]
+    return r
+
+
+def missing(row):
+    assert row["status"] == "missing" and "views" not in row and "approx" not in row
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<span hidden>42 views</span>",
+        '<section class="ad"><span>42 views</span></section>',
+        f'<article><a href="{OTHER}">Other</a><span>42 views</span></article>',
+        "<p>It says 42 views today.</p>",
+        '<meta property="og:description" content="I saw 42 views today">',
+        '<meta property="og:description" content="42 views"><span>56 views</span>',
+        '<b aria-label="42 views">56 views</b>',
+        "<span>42 views</span><span>42 views</span>",
+        "<span>−42 views</span>",
+        "<span>조회수 12,34</span>",
+        "<span>조회수 2.0</span>",
+        "<span>조회수 42% 증가</span>",
+        '<span class="hidden">42 views</span>',
+        '<span aria-hidden="true" aria-label="42 views"></span>',
+        '<i aria-label="42 views"></i><b aria-label="42 views"></b>',
+        '<meta name="description" content="42 views"><meta name="description" content="54 views">',
+        '<div><span id="x">42 views</span></div><style>#x { display:none }</style>',
+        '<div><a href="/broken"><span>42 views</span></a></div>',
+        '<div><p>Other</p><span>42 views</span><a href="/@other/post/Other">here</a></div>',
+        "<button>42 views</button>",
+        "<code>42 views</code>",
+        "<aside><span>42 views</span></aside>",
+        "<template>42 views</template>",
+        '<div role="dialog">42 views</div>',
+        '<div aria-label="stats for 42 views"></div>',
+        "<blockquote>42 views</blockquote>",
+        '<nav><i aria-label="42 views"></i></nav>',
+    ],
+)
+def test_unrelated_single_record_metric(content):
+    missing(read(content))
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        dict(other=dict(EXTRA, quoted_post=dict(POST, public_view_count=89))),
+        dict(thread_items=[dict(post=EXTRA), dict(post=dict(POST, public_view_count=89))]),
+        dict(POST, is_ad=True, view_count=101),
+        dict(POST, is_sponsored=True, view_count=101),
+        dict(POST, text_post_app_info=dict(is_reply=False, is_promoted=True, view_count=12)),
+        dict(POST, view_count=41, public_view_count=42),
+        dict(main_post=EXTRA, items=[dict(POST, public_view_count=42)]),
+    ],
+)
+def test_non_primary_or_conflicting_structured_counts(record):
+    missing(read("", record))
+
+
+@pytest.mark.parametrize(
+    "value,expected,rounded",
+    [
+        ("0 views", 0, False),
+        ("1 view", 1, False),
+        ("2.6K views", 2600, True),
+        ("조회수 1.2만", 12000, True),
+        ("조회수 12,345회", 12345, False),
+        ("조회 3천", 3000, True),
+        ("1.5M views", 1500000, True),
+    ],
+)
+@pytest.mark.parametrize("channel", ["label", "accessibility"])
+def test_owned_count_survives_unrelated_script(value, expected, rounded, channel):
+    markup = (
+        COUNT.replace("120 views", value)
+        if channel == "label"
+        else f'<a href="{LINK}" aria-label="{value}"></a>'
+    )
+    row = read(ARTICLE.replace(COUNT, markup), [POST, EXTRA])
+    assert row["status"] == "ok" and row["views"] == expected and row["approx"] == rounded
+    assert row["viewReason"] == channel
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda c: c.replace(PROFILE, "/@notwriter", 1),
+        lambda c: c.replace(COUNT, COUNT.replace(LINK, OTHER)),
+        lambda c: c.replace(COUNT, COUNT.replace(LINK, "/relative")),
+        lambda c: c.replace(COUNT, COUNT + COUNT),
+        lambda c: c.replace(COUNT, COUNT.replace("<span>", '<span aria-hidden="true">')),
+        lambda c: c.replace(COUNT, COUNT.replace("<span>", '<span class="promoted">')),
+        lambda c: c.replace(COUNT, COUNT.replace("<span>", '<span style="display:none">')),
+        lambda c: c.replace(COUNT, COUNT.replace("120 views", "120 views today")),
+        lambda c: c.replace(COUNT, COUNT.replace("120 views", "It got 120 views")),
+        lambda c: c.replace(COUNT, '<div role="dialog">' + COUNT + "</div>"),
+        lambda c: c.replace(BYLINE, BYLINE.replace(LINK, OTHER)),
+        lambda c: c.replace(BYLINE, BYLINE.replace(DATE, "2026-01-01T00:00:00Z")),
+        lambda c: c.replace(BYLINE, ""),
+        lambda c: c.replace(BODY, ""),
+        lambda c: c.replace(BODY, BODY + BODY),
+        lambda c: c.replace(BODY, BODY + f'<a href="{OTHER}">other</a>'),
+        lambda c: c.replace(BODY, BODY + "<article>another</article>"),
+        lambda c: c.replace("<article>", '<article data-sponsored="true">'),
+        lambda c: "<article>other</article>" + c,
+        lambda c: c.replace("<article>", '<article class="recommendation">'),
+        lambda c: c + '<span aria-label="122 views"></span>',
+        lambda c: c + '<meta name="description" content="122 views">',
+    ],
+)
+def test_owned_count_needs_each_anchor(change):
+    missing(read(change(ARTICLE), [POST, EXTRA]))
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        dict(POST, caption=dict(text="120 views")),
+        dict(POST, caption=dict(text="0.12K views")),
+        dict(POST, caption=None),
+        dict(POST, text_post_app_info=dict(reply_to_post_id=None)),
+    ],
+)
+def test_weak_body_or_ambiguous_caption_number(record):
+    missing(read(ARTICLE, [record, EXTRA]))
+
+
+def test_count_needs_identity_and_requested_date():
+    missing(read(ARTICLE, [POST, EXTRA], META.split("<meta")[0]))
+    missing(read(ARTICLE, [POST, EXTRA], job={k: v for k, v in JOB.items() if k != "at"}))
+
+
+@pytest.mark.parametrize("label", ["조회수 12,345회", "조회 12,345 회", "조회수: 12,345회"])
+def test_header_suffix_with_repeated_target(label):
+    head = f'<a href="{LINK}"><h1>Thread</h1><span>{label}</span></a>'
+    page = head + f"<article>{BYLINE}{BODY}</article>"
+    row = read(page, [POST, EXTRA])
+    assert row["status"] == "ok" and row["views"] == 12345 and row["approx"] is False
+    for extra in (" 안내", "회", "!", "2", "증가"):
+        missing(read(page.replace(label, label + extra), [POST, EXTRA]))
+
+
+@pytest.mark.parametrize("field", ["quoted_post", "reply_to_post", "reposted_post"])
+def test_profile_only_discovers_independent_thread_roots(field):
+    root = dict(POST, public_view_count=0)
+    tail = dict(POST, code="tail", view_count=99)
+
+    def group(p):
+        return dict(thread_items=[dict(post=p)])
+
+    posts = [
+        dict(thread_items=[dict(post=root), dict(post=tail)]),
+        {field: group(tail)},
+        group(dict(tail, is_sponsored=True)),
+        group(dict(tail, is_reply=True)),
+    ]
+    source = f'<link rel="canonical" href="{PROFILE}"><script>' + json.dumps(posts) + "</script>"
+    request = dict(v=1, jobs=[dict(id="profile", user=USER, kind="profile")])
+    (r,) = worker.run(request, reader=lambda _: source, clock=lambda: AT + 1000)["results"]
+    assert r["status"] == "ok" and [p["code"] for p in r["posts"]] == [KEY]
+    assert r["posts"][0]["views"] == 0

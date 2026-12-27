@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 
-from .detail_header import harmless, resolve, unsafe
+from .detail_header import harmless, resolve, standalone, unsafe
 from .model import ORIGIN, target
 from .parse import PATTERNS, dict_or, display_values
 from .repeated_target import corroborated
@@ -345,7 +345,9 @@ def classify(source, doc, expected, at, candidate):
                 checks(layout, doc, expected, at, start, end, "excluded", "excluded", position),
             )
         form = "single" if end == start + 1 else "split"
-        if found.start() != first or stop != offset + len(doc.text[end - 1]):
+        if (found.start() != first or stop != offset + len(doc.text[end - 1])) and not (
+            form == "single" and standalone(doc.text[start], candidate)
+        ):
             form = "inline"
         area = region(layout, start, form)
         order = location(layout, expected, start)

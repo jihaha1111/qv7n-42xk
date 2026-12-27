@@ -25,6 +25,16 @@ def clean(text):
     return " ".join(text.split())
 
 
+def standalone(text, candidate=None):
+    """Allow the Korean count suffix only at the end of a complete view label."""
+    text = clean(text)
+    if text.startswith("조회"):
+        text = text.removesuffix("회").strip()
+    return any(p.fullmatch(text) for p in PATTERNS) and (
+        candidate is None or display_values(text) == {candidate}
+    )
+
+
 def unsafe(node, *, title_control=False):
     a = node.attrs
     return (
@@ -336,7 +346,7 @@ def resolve(layout, doc, expected, at, start, end):
     if not group:
         return None
     value = layout.words[start]
-    if not any(p.fullmatch(value) for p in PATTERNS):
+    if not standalone(value):
         return None
     counts = display_values(value)
     if len(counts) != 1 or any(display_values(t) for t in doc.labels):

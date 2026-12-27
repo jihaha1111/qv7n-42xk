@@ -13,9 +13,10 @@ from .detail_header import (
     harmless,
     inside,
     link_key,
+    standalone,
     unsafe,
 )
-from .parse import PATTERNS, dict_or, display_values, objects
+from .parse import dict_or, display_values, objects
 from .visibility import hidden_evidence
 
 
@@ -163,11 +164,7 @@ def corroborated(layout, doc, expected, at, start, end, candidate, signals):
     if not _heading(layout, expected, start, end):
         return False
     label = layout.words[start]
-    if (
-        not any(pattern.fullmatch(label) for pattern in PATTERNS)
-        or display_values(label) != {candidate}
-        or any(display_values(text) for text in doc.labels)
-    ):
+    if not standalone(label, candidate) or any(display_values(text) for text in doc.labels):
         return False
     text = caption(doc, expected[1])
     identity = _dated_link(layout, expected, at, end)

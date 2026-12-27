@@ -10,9 +10,17 @@ from dataclasses import dataclass
 from urllib.parse import unquote
 
 from .browser import status_of
+from .detail_header import standalone
 from .item_evidence import outside_caption, single_resource
+from .metric_evidence import (
+    DESCRIPTIONS,
+    consistent,
+    primary_record,
+    sponsored,
+    supported,
+)
 from .model import CODE, ORIGIN, handle, integer, target, url
-from .parse import PATTERNS, Document, dict_or, display_values, metrics, objects, relation, values
+from .parse import Document, dict_or, display_values, metrics, objects, relation, values
 from .view_structure import classify
 
 MAX_ITEMS = 40
@@ -127,6 +135,7 @@ class Limited(Exception):
 class Page(Document):
     def __init__(self, source, *, track_links=True):
         self.locations = []
+        self.descriptions = []
         self.track_links = track_links
         self.links = []
         self.active_link = None
@@ -150,6 +159,8 @@ class Page(Document):
             self.locations.append(a.get("href"))
         if tag == "meta" and a.get("property") == "og:url":
             self.locations.append(a.get("content"))
+        if tag == "meta" and (a.get("property") or a.get("name")) in DESCRIPTIONS:
+            self.descriptions.append(a.get("content") or "")
         if tag == "base":
             self.has_base = True
         if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} or a.get("role") == "heading":
@@ -196,15 +207,13 @@ class Page(Document):
             sources = [("label", " ".join(self.text[start:end]))]
             sources.extend(("accessibility", value) for value in self.labels[first:last])
             for field, text in sources:
-                if not any(p.fullmatch(text.strip()) for p in PATTERNS):
+                if not standalone(text):
                     continue
-                counts = display_values(text)
-                if counts and counts != {candidate}:
+                if display_values(text) != {candidate}:
                     return "conflict"
-                if counts:
-                    bound.add(link)
-                    if field == basis:
-                        same_source = True
+                bound.add(link)
+                if field == basis:
+                    same_source = True
         if not bound:
             return "unbound"
         if len(bound) > 1 or (not same_source and expected not in bound):
@@ -263,7 +272,11 @@ def thread_groups(scripts):
             if "thread_items" in node:
                 yield node
             else:
-                stack.extend(reversed(node.values()))
+                stack.extend(
+                    v
+                    for k, v in reversed(node.items())
+                    if k not in ("quoted_post", "reposted_post", "reply_to_post")
+                )
 
 
 def roots(doc, owner, now):
@@ -274,10 +287,16 @@ def roots(doc, owner, now):
             continue
         post = items[0]["post"]
         info = dict_or(post.get("text_post_app_info"))
-        if info.get("reposted_post") is not None or relation(post, owner, set()) in (
-            "self_reply",
-            "reply",
-            "reply_unknown",
+        if (
+            sponsored(post)
+            or post.get("reposted_post") is not None
+            or info.get("reposted_post") is not None
+            or relation(post, owner, set())
+            in (
+                "self_reply",
+                "reply",
+                "reply_unknown",
+            )
         ):
             continue
         at = verify_root(post, owner, now)
@@ -315,8 +334,9 @@ def detail(doc, owner, code, expected, now, *, source=None):
     if len(times) != 1 or (expected is not None and expected not in times):
         raise Unverified("time_mismatch")
     at = times.pop()
+    primary = primary_record(doc, code, matches)
     result = dict(code=code, at=at)
-    for p in matches:
+    for p in matches if primary else ():
         for k, v in values(p).items():
             if result.setdefault(k, v) != v:
                 raise Unverified("conflicting_data")
@@ -328,29 +348,35 @@ def detail(doc, owner, code, expected, now, *, source=None):
     if m["status"] != "ok" or integer(m["views"]) is None:
         raise Unverified
     basis = "label" if m["basis"] == "document" else m["basis"]
-    if basis in ("label", "accessibility"):
-        mixed = any(p.get("code") not in (None, code) and "user" in p for p in objects(doc.scripts))
-        scope = doc.label_scope((owner, code), (m["views"], m["approx"]), basis)
-        if mixed or scope in ("other", "conflict"):
-            row = dict(result, status="missing", viewReason=f"mixed_{basis}_{scope}")
-            if basis == "label" and scope == "unbound" and source is not None:
-                candidate = (m["views"], m["approx"])
-                shape, value, checks = classify(source, doc, (owner, code), at, candidate)
-                if value is not None and value == candidate and expected == at:
-                    return dict(
-                        result,
-                        status="ok",
-                        viewReason="label",
-                        views=m["views"],
-                        approx=m["approx"],
-                    )
-                row["viewStructure"] = shape or "invalid"
-                if checks is not None:
-                    row["viewChecks"] = checks
-            return row
-    elif basis not in ("matched_id", "description"):
+    approved = dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
+    withheld = dict(result, status="missing", viewReason="conflicting")
+    if basis == "matched_id":
+        return approved if primary else withheld
+    if basis not in ("description", "accessibility", "label"):
         raise Unverified
-    return dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
+    candidate = (m["views"], m["approx"])
+    mixed = any(
+        p.get("code") not in (None, code)
+        and any(k in p for k in ("user", "taken_at", "text_post_app_info", "caption"))
+        for p in objects(doc.scripts)
+    )
+    coherent = primary and consistent(doc, candidate)
+    if basis in ("label", "accessibility"):
+        scope = doc.label_scope((owner, code), candidate, basis)
+        if mixed or scope in ("other", "conflict"):
+            withheld["viewReason"] = f"mixed_{basis}_{scope}"
+            if basis == "label" and scope == "unbound" and source is not None:
+                shape, value, checks = classify(source, doc, (owner, code), at, candidate)
+                if coherent and value == candidate and expected == at:
+                    return approved
+                withheld["viewStructure"] = shape or "invalid"
+                if checks is not None:
+                    withheld["viewChecks"] = checks
+            if scope != "target" or expected != at:
+                return withheld
+    if not coherent or not supported(source, doc, (owner, code), expected, candidate, basis, mixed):
+        return withheld
+    return approved
 
 
 def page_signal(link, text):
