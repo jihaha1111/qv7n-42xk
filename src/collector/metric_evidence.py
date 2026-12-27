@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from .detail_header import caption, clean, inside, link_key, standalone, unsafe
+from .detail_header import TITLES, caption, clean, inside, link_key, standalone, unsafe
 from .item_evidence import exact_page
 from .model import MULT, ORIGIN, target
 from .parse import PATTERNS, dict_or, display_values, objects
 from .post_fields import sponsored
-from .view_structure import Layout, script_position
+from .view_structure import Layout, classify, script_position
 from .visibility import hidden_evidence
 
 DESCRIPTIONS = ("description", "og:description", "twitter:description", "og:title")
@@ -65,6 +65,44 @@ def consistent(doc, candidate):
         if display_values(text) - {candidate}:
             return False
     return True
+
+
+def verified_header(source, doc, expected, at, candidate, *, combined_link=False):
+    if not source or at is None or not any(t.casefold() in TITLES for t in doc.text):
+        return False
+    if not exact_page(doc, expected):
+        return False
+    if combined_link:
+        # This exception is only for a single self link with exactly two
+        # text nodes. It must not override other negative visibility checks.
+        found = 0
+        for href, start, end, _, _ in doc.links:
+            if not href or end - start != 2 or doc.text[start].casefold() not in TITLES:
+                continue
+            try:
+                key = target(ORIGIN + href if href.startswith("/") else href)
+            except ValueError:
+                continue
+            if key == expected and standalone(doc.text[start + 1], candidate):
+                found += 1
+        if found != 1:
+            return False
+    _, verified, _ = classify(source, doc, expected, at, candidate)
+    return verified == candidate
+
+
+def header_dispute(source, doc, expected, at, count):
+    """A separately proven page heading can refute a stale structured count."""
+    if not any(t.casefold() in TITLES for t in doc.text):
+        return False
+    text = " ".join(doc.text)
+    observed = display_values(text)
+    if len(observed) != 1 or _compatible_label(text, count):
+        return False
+    candidate = observed.pop()
+    # Apply the same independent header, author, date and permalink checks
+    # used for a display-only value. No arbitrary text can supply a count.
+    return consistent(doc, candidate) and verified_header(source, doc, expected, at, candidate)
 
 
 def _source(layout, basis, candidate):
@@ -166,6 +204,29 @@ def _owned_link(layout, node, doc, expected, at):
     )
 
 
+def _another_heading(layout, node):
+    """A heading or a named section may scope an otherwise standalone label."""
+    if any(n.heading() for n in node.lineage()):
+        return True
+    if node.start and any(
+        n.heading() and not layout.title(n) for n in layout.parents[node.start - 1].lineage()
+    ):
+        return True
+    sections = {n for n in node.lineage() if n.tag == "section" or n.attrs.get("role") == "region"}
+    for section in sections:
+        name = clean(section.attrs.get("aria-label") or "").casefold()
+        refs = (section.attrs.get("aria-labelledby") or "").split()
+        if (name and name not in TITLES) or any(not layout.title(layout.ids.get(k)) for k in refs):
+            return True
+    return bool(sections) and any(
+        n.heading()
+        and n.end <= node.start
+        and not layout.title(n)
+        and any(parent in sections for parent in n.lineage())
+        for n in layout.elements
+    )
+
+
 def _visible(layout, doc, expected, at, candidate, channel, mixed):
     node = _source(layout, channel, candidate)
     if node is None or any(
@@ -181,6 +242,8 @@ def _visible(layout, doc, expected, at, candidate, channel, mixed):
             return False
     if split or mixed or any(n.card() for n in node.lineage()):
         return _owned_link(layout, node, doc, expected, at)
+    if _another_heading(layout, node):
+        return False
     return all(
         n.tag != "a" or not inside(node, n) or link_key(n) == expected for n in layout.elements
     )

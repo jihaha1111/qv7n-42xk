@@ -22,9 +22,11 @@ from .item_evidence import exact_page, notice, outside_caption, single_resource
 from .metric_evidence import (
     DESCRIPTIONS,
     consistent,
+    header_dispute,
     linked_dispute,
     primary_record,
     supported,
+    verified_header,
 )
 from .model import CODE, ORIGIN, handle, integer, target, url
 from .parse import Document, dict_or, display_values, metrics, objects, relation
@@ -506,9 +508,11 @@ def detail(doc, owner, code, expected, now, *, source=None):
     approved = dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
     withheld = dict(result, status="missing", viewReason="conflicting")
     if basis == "matched_id":
-        return (
-            approved if primary and not linked_dispute(doc, (owner, code), m["views"]) else withheld
-        )
+        if not primary or linked_dispute(doc, (owner, code), m["views"]):
+            return withheld
+        if header_dispute(source, doc, (owner, code), expected, m["views"]):
+            return withheld
+        return approved
     if basis not in ("description", "accessibility", "label"):
         raise Unverified
     candidate = (m["views"], m["approx"])
@@ -531,9 +535,21 @@ def detail(doc, owner, code, expected, now, *, source=None):
                     withheld["viewChecks"] = checks
             if scope != "target" or expected != at:
                 return withheld
-    if not coherent or not supported(source, doc, (owner, code), expected, candidate, basis, mixed):
+    if not coherent:
         return withheld
-    return approved
+    if supported(source, doc, (owner, code), expected, candidate, basis, mixed):
+        return approved
+    # A single-record page can wrap its title and count in the same link,
+    # just like the independently verified multi-record page above.
+    if (
+        basis == "label"
+        and not mixed
+        and scope == "unbound"
+        and expected == at
+        and verified_header(source, doc, (owner, code), at, candidate, combined_link=True)
+    ):
+        return approved
+    return withheld
 
 
 def parse(source, owner, code, expected, now, *, http=200):

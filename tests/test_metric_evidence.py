@@ -322,3 +322,110 @@ def test_reject_incompatible_units(label, count, valid):
         assert row["status"] == "ok" and row["views"] == count and row["approx"] is False
     else:
         missing(row)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("wrap", ["both", "title", "empty"])
+@pytest.mark.parametrize(
+    "display,actual,valid",
+    [
+        ("120 views", 0, False),
+        ("0 views", 120, False),
+        ("120 views", 119, False),
+        ("120 views", 120, True),
+        ("조회수 1.2천 회", 1234, True),
+        ("조회수 1.2천 회", 0, False),
+        ("1.2K views", 1149, False),
+        ("1.2K views", 1150, True),
+        ("1.2K views", 1299, True),
+        ("1.2K views", 1300, False),
+    ],
+)
+def test_conflicting_verified_heading_never_becomes_zero_or_overwrites_exact(
+    mixed, wrap, display, actual, valid
+):
+    title = "<h1>Thread</h1>"
+    counter = f"<span>{display}</span>"
+    start = f'<a href="{LINK}">'
+    head = {
+        "both": start + title + counter + "</a>",
+        "title": start + title + "</a>" + counter,
+        "empty": start + "</a>" + title + counter,
+    }[wrap]
+    page = head + f"<article>{BYLINE}{BODY}</article>"
+    extra = [EXTRA] if mixed else []
+    # The independent display must itself be attributable to this post.
+    assert read(page, [POST, *extra])["status"] == "ok"
+    row = read(page, [dict(POST, public_view_count=actual, like_count=7), *extra])
+    assert row["likes"] == 7
+    if valid:
+        assert row["status"] == "ok" and row["views"] == actual and row["approx"] is False
+    else:
+        missing(row)
+        assert row["viewReason"] == "conflicting"
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        f'<a href="{OTHER}"><h1>Thread</h1><span>120 views</span></a>',
+        f'<a href="{LINK}"><h1>Thread</h1><p>120 views in my post</p></a>',
+        f'<a href="{LINK}"><h1>Thread</h1><span hidden>120 views</span></a>',
+        f'<div class="sponsored"><a href="{LINK}"><h1>Thread</h1><span>120 views</span></a></div>',
+        "<section><h2>Other title</h2><span>120 views</span></section>",
+        f'<a href="{LINK}"><h1>Thread</h1><span>120 views</span></a><span>120 views</span>',
+    ],
+)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_other_or_unverified_heading_cannot_override_a_target_record(head, mixed):
+    page = head + f"<article>{BYLINE}{BODY}</article>"
+    extra = [EXTRA] if mixed else []
+    missing(read(page, [POST, *extra]))
+    row = read(page, [dict(POST, public_view_count=23), *extra])
+    assert row["status"] == "ok" and row["views"] == 23 and not row["approx"]
+
+
+@pytest.mark.parametrize("counter", ["<span>120 views</span>", '<i aria-label="120 views"></i>'])
+@pytest.mark.parametrize(
+    "region",
+    [
+        "<h2>Suggested authors</h2>{}",
+        '<div role="heading">Account stats</div>{}',
+        "<section><h2>Other</h2><p>statistics</p>{}</section>",
+        '<section aria-label="Account">{}</section>',
+        '<div role="region" aria-labelledby="unrelated">{}</div>',
+        "<h2>{}</h2>",
+        '<section aria-labelledby="bad"><h2 id="bad">Another post</h2>{}</section>',
+    ],
+)
+def test_single_record_does_not_own_an_unrelated_section(counter, region):
+    missing(read(region.format(counter)))
+    assert read(region.format(counter), [dict(POST, view_count=44)])["views"] == 44
+
+
+@pytest.mark.parametrize("heading", ["Thread", "스레드"])
+def test_page_heading_without_a_competing_section(heading):
+    page = f'<section aria-labelledby="title"><h1 id="title">{heading}</h1><span>120 views</span></section>'
+    assert read(page)["views"] == 120
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda s: s.replace(LINK, OTHER, 1),
+        lambda s: s.replace(DATE, "2000-01-01T00:00:00Z"),
+        lambda s: s.replace(PROFILE + '">', url("other") + '">'),
+        lambda s: s.replace("Thread", "Other"),
+        lambda s: s.replace("120 views", "120 views today"),
+        lambda s: s.replace("120 views", "<span hidden>120 views</span>"),
+        lambda s: s.replace("<h1>", "<h1 hidden>"),
+        lambda s: s.replace("<article>", "<article data-ad='true'>"),
+        lambda s: s.replace("<article>", "<article aria-hidden='true'>"),
+        lambda s: s.replace(BYLINE, ""),
+        lambda s: s.replace(BYLINE, BYLINE + BYLINE),
+        lambda s: s.replace("<span>", "<span role='alert'>"),
+    ],
+)
+def test_combined_title_and_counter_need_the_same_proof_without_suggestions(mutate):
+    text = f'<a href="{LINK}"><h1>Thread</h1><span>120 views</span></a><article>{BYLINE}{BODY}</article>'
+    missing(read(mutate(text)))
