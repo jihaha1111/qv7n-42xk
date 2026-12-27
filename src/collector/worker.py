@@ -8,8 +8,8 @@ import sys
 import time
 
 from .browser import status_of
-from .model import CODE, handle, integer, target, url
-from .parse import Document, dict_or, metrics, objects, relation, values
+from .model import CODE, ORIGIN, handle, integer, target, url
+from .parse import PATTERNS, Document, dict_or, display_values, metrics, objects, relation, values
 
 MAX_ITEMS = 40
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -46,8 +46,13 @@ class Limited(Exception):
 
 
 class Page(Document):
-    def __init__(self, source):
+    def __init__(self, source, *, track_links=True):
         self.locations = []
+        self.track_links = track_links
+        self.links = []
+        self.active_link = None
+        self.bad_links = False
+        self.has_base = False
         super().__init__(source)
 
     def handle_starttag(self, tag, attrs):
@@ -60,7 +65,69 @@ class Page(Document):
             self.locations.append(a.get("href"))
         if tag == "meta" and a.get("property") == "og:url":
             self.locations.append(a.get("content"))
+        if tag == "base":
+            self.has_base = True
+        if self.track_links and tag == "a" and not self.mode:
+            if self.active_link is not None or len(a) != len(attrs):
+                self.bad_links = True
+            self.active_link = (a.get("href"), len(self.text), len(self.labels))
         super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and not self.mode and self.active_link is not None:
+            href, start, label = self.active_link
+            self.links.append((href, start, len(self.text), label, len(self.labels)))
+            self.active_link = None
+        super().handle_endtag(tag)
+
+    def label_scope(self, expected, candidate, basis):
+        # Only a closed link with a standalone metric is a binding hint. Never
+        # infer ownership from the page URL, script order or a nearby timestamp.
+        if self.bad_links or self.active_link is not None:
+            return "unbound"
+        bound = set()
+        same_source = False
+        for href, start, end, first, last in self.links:
+            if not href:
+                continue
+            if href.startswith("/") and not self.has_base:
+                href = ORIGIN + href
+            try:
+                link = target(href)
+            except ValueError:
+                continue
+            if not link[1]:
+                continue
+            sources = [("label", " ".join(self.text[start:end]))]
+            sources.extend(("accessibility", value) for value in self.labels[first:last])
+            for field, text in sources:
+                if not any(p.fullmatch(text.strip()) for p in PATTERNS):
+                    continue
+                counts = display_values(text)
+                if counts and counts != {candidate}:
+                    return "conflict"
+                if counts:
+                    bound.add(link)
+                    if field == basis:
+                        same_source = True
+        if not bound:
+            return "unbound"
+        if len(bound) > 1 or (not same_source and expected not in bound):
+            return "conflict"
+        if not same_source:
+            return "unbound"
+        return "target" if expected in bound else "other"
+
+    def missing_reason(self):
+        # metrics() already removed all matches also present in captions.
+        fields = ("description", "og:description", "twitter:description", "og:title")
+        if (
+            any(display_values(self.meta.get(k, "")) for k in fields)
+            or any(display_values(label) for label in self.labels)
+            or display_values(" ".join(self.text))
+        ):
+            return "caption_only"
+        return "absent"
 
 
 def verify_root(post, owner, now):
@@ -155,20 +222,26 @@ def detail(doc, owner, code, expected, now):
             if result.setdefault(k, v) != v:
                 raise Unverified
     m = metrics(doc, owner, code, initial=doc)
-    if m["status"] in ("missing", "ambiguous"):
-        return dict(result, status="missing")
+    if m["status"] == "missing":
+        return dict(result, status="missing", viewReason=doc.missing_reason())
+    if m["status"] == "ambiguous":
+        return dict(result, status="missing", viewReason="conflicting")
     if m["status"] != "ok" or integer(m["views"]) is None:
         raise Unverified
-    if m["basis"] in ("label", "document", "accessibility") and any(
-        p.get("code") not in (None, code) and "user" in p for p in objects(doc.scripts)
-    ):
-        # A page-wide label may describe a different card.
-        return dict(result, status="missing")
-    return dict(result, status="ok", views=m["views"], approx=m["approx"])
+    basis = "label" if m["basis"] == "document" else m["basis"]
+    if basis in ("label", "accessibility"):
+        mixed = any(p.get("code") not in (None, code) and "user" in p for p in objects(doc.scripts))
+        scope = doc.label_scope((owner, code), (m["views"], m["approx"]), basis)
+        if mixed or scope in ("other", "conflict"):
+            # Even an apparent target link cannot override the mixed-page veto.
+            return dict(result, status="missing", viewReason=f"mixed_{basis}_{scope}")
+    elif basis not in ("matched_id", "description"):
+        raise Unverified
+    return dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
 
 
 def parse(source, owner, code, expected, now):
-    doc = Page(source)
+    doc = Page(source, track_links=code is not None)
     text = " ".join(" ".join(doc.text + doc.labels).split())
     if status_of(url(owner, code), 200, text, False) != "ok" or BLOCK.search(text):
         raise Limited

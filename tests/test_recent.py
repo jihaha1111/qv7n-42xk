@@ -103,7 +103,20 @@ def test_ready(ctx, event, capsys):
     assert data == dict(op="receive", **META, batch="one", v=1, results=data["results"])
     p, v = data["results"]
     assert p["status"] == v["status"] == "ok" and v["views"] == 123
+    assert "viewReason" not in p and v["viewReason"] == "matched_id"
     assert v["code"] == p["posts"][0]["code"] and v["at"] == p["posts"][0]["at"]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_private_reason_no_extra_read(ctx, capsys):
+    page = list(PAGES.values())[1].replace('"public_view_count"', '"unused"')
+    page += '<script>{"user":{},"code":"Other"}</script><span>42 views</span>'
+    ctx.responses = [dict(READY, jobs=JOBS["jobs"][1:]), page.encode(), dict(state="accepted")]
+    assert recent.main() == 0
+    assert [item[0] for item in ctx.calls] == ["POST", "GET", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["status"] == "missing" and row["viewReason"] == "mixed_label_unbound"
+    assert "views" not in row and "approx" not in row
     assert capsys.readouterr() == ("", "")
 
 

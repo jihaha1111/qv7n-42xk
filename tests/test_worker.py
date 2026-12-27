@@ -124,6 +124,7 @@ def test_uncertain_profile_stops_detail(doc):
 def test_access_stops_profile(notice):
     (row,) = execute([V, P], html(ROOT, detail=True, notice=notice))
     assert row["status"] == "limited" and "views" not in row
+    assert "viewReason" not in row
 
 
 @pytest.mark.parametrize(
@@ -143,32 +144,50 @@ def test_invalid_detail_stops_profile(doc):
     (row,) = execute([V, P], doc)
     assert row["status"] in ("limited", "uncertain")
     assert row["code"] == KEY and row["at"] == AT and "views" not in row
+    assert "viewReason" not in row
 
 
 @pytest.mark.parametrize(
-    "doc",
+    "doc,reason",
     [
-        html(ROOT, detail=True),
-        html(dict(ROOT, public_view_count=1, view_count=2), detail=True),
-        html(dict(ROOT, caption=dict(text="123 views")), notice="123 views", detail=True),
-        html(ROOT, detail=True, notice="123 views 789 views"),
+        (html(ROOT, detail=True), "absent"),
+        (html(dict(ROOT, public_view_count=1, view_count=2), detail=True), "conflicting"),
+        (
+            html(dict(ROOT, caption=dict(text="123 views")), notice="123 views", detail=True),
+            "caption_only",
+        ),
+        (html(ROOT, detail=True, notice="123 views 789 views"), "conflicting"),
     ],
 )
-def test_missing_isolated(doc):
+def test_missing_isolated(doc, reason):
     row, profile = execute([V, P], doc, html(ROOT))
-    assert row == dict(id=V["id"], user=NAME, status="missing", code=KEY, at=AT, observedAt=NOW)
-    assert profile["status"] == "ok"
+    assert row == dict(
+        id=V["id"], user=NAME, status="missing", code=KEY, at=AT, observedAt=NOW, viewReason=reason
+    )
+    assert profile["status"] == "ok" and "viewReason" not in profile
 
 
 @pytest.mark.parametrize(
-    "page,count,approx",
+    "page,count,approx,reason",
     [
-        (html(dict(ROOT, view_count=0), detail=True), 0, False),
-        (html(ROOT, detail=True, notice="조회수 1.2만"), 12000, True),
-        (html(ROOT, detail=True, notice="123 views"), 123, False),
+        (html(dict(ROOT, view_count=0), detail=True), 0, False, "matched_id"),
+        (html(ROOT, detail=True, notice="조회수 1.2만"), 12000, True, "label"),
+        (html(ROOT, detail=True, notice="123 views"), 123, False, "label"),
+        (
+            html(ROOT, detail=True, notice='<span aria-label="123 views"></span>'),
+            123,
+            False,
+            "accessibility",
+        ),
+        (
+            html(ROOT, detail=True, notice='<meta property="og:description" content="123 views">'),
+            123,
+            False,
+            "description",
+        ),
     ],
 )
-def test_views_no_expected_time(page, count, approx):
+def test_views_no_expected_time(page, count, approx, reason):
     job = {k: v for k, v in V.items() if k not in ("slot", "at")}
     (row,) = execute([job], page)
     assert row == dict(
@@ -180,6 +199,7 @@ def test_views_no_expected_time(page, count, approx):
         observedAt=NOW,
         views=count,
         approx=approx,
+        viewReason=reason,
     )
 
 
@@ -309,6 +329,77 @@ def test_nested_quote_not_another_profile_root():
 def test_unscoped_visible_label_on_multi_post_document():
     (row,) = execute([V], html(ROOT, dict(ROOT, code="extra"), detail=True, notice="42 views"))
     assert row["status"] == "missing" and "views" not in row
+    assert row["viewReason"] == "mixed_label_unbound"
+
+
+@pytest.mark.parametrize("basis", ["label", "accessibility"])
+@pytest.mark.parametrize("scope", ["target", "other", "unbound", "conflict"])
+def test_mixed_scope_never_promotes(basis, scope):
+    def link(href):
+        if basis == "accessibility":
+            return f'<a href="{href}" aria-label="1.2K views"></a>'
+        return f'<a href="{href}"><span>1.2K</span> views</a>'
+
+    current = link(f"/@{NAME}/post/{KEY}")
+    other = link(url(NAME, "reply"))
+    notices = dict(target=current, other=other, unbound=link("/"), conflict=current + other)
+    reply = dict(ROOT, code="reply", text_post_app_info=dict(is_reply=True))
+    page = html(dict(ROOT, like_count=0), reply, detail=True, notice=notices[scope])
+    row, profile = execute([V, P], page, html(ROOT))
+    assert row["status"] == "missing" and row["likes"] == 0
+    assert row["viewReason"] == f"mixed_{basis}_{scope}"
+    assert "views" not in row and "approx" not in row
+    assert profile["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        f'<a href="{url(NAME, KEY)}">time</a>123 views',
+        f'<a href="{url(NAME, KEY)}">123 views',
+        f'<a href="{url(NAME, KEY)}">text 123 views</a>',
+        f'<a href="{url(NAME, KEY)}" href="/">123 views</a>',
+        f'<a href="{url(NAME, KEY)}"><a>123 views</a></a>',
+        f'<base href="https://example.invalid/"><a href="/@{NAME}/post/{KEY}">123 views</a>',
+        f'<a href="https://example.invalid/@{NAME}/post/{KEY}">123 views</a>',
+    ],
+)
+def test_unbound_link(notice):
+    (row,) = execute([V], html(ROOT, dict(ROOT, code="extra"), detail=True, notice=notice))
+    assert row["viewReason"] == "mixed_label_unbound"
+
+
+def test_foreign_metric_link_even_without_secondary_script():
+    notice = f'<a href="{url("other", KEY)}">123 views</a>'
+    (row,) = execute([V], html(ROOT, detail=True, notice=notice))
+    assert row["viewReason"] == "mixed_label_other" and "views" not in row
+
+
+@pytest.mark.parametrize(
+    "owner,count,scope",
+    [(NAME, 123, "unbound"), ("other", 123, "conflict"), (NAME, 789, "conflict")],
+)
+def test_different_source_is_not_a_binding(owner, count, scope):
+    notice = '<span aria-label="123 views"></span>'
+    notice += f'<a href="{url(owner, KEY)}">{count} views</a>'
+    (row,) = execute([V], html(ROOT, dict(ROOT, code="extra"), detail=True, notice=notice))
+    assert row["viewReason"] == f"mixed_accessibility_{scope}" and "views" not in row
+
+
+@pytest.mark.parametrize(
+    "notice", ['<meta name="description" content="123 views">', '<span aria-label="123 views">']
+)
+def test_caption_only_in_other_channels(notice):
+    page = html(dict(ROOT, caption=dict(text="123 views")), detail=True, notice=notice)
+    (row,) = execute([V], page)
+    assert row["viewReason"] == "caption_only" and "views" not in row
+
+
+def test_structured_zero_is_not_another_cards_label():
+    notice = f'<a href="{url(NAME, "reply")}">123 views</a>'
+    page = html(dict(ROOT, view_count=0), dict(ROOT, code="reply"), detail=True, notice=notice)
+    (row,) = execute([V], page)
+    assert row["viewReason"] == "matched_id" and row["views"] == 0
 
 
 def test_response_limit_stops_before_next_job(monkeypatch):
