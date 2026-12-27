@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import sys
 import time
 from contextlib import closing
@@ -91,7 +92,16 @@ def fetch(link, until, *, on_attempt=None):
     parts = urlsplit(link)
     check(link == url(*target(link)))
     with closing(connect(parts, until)) as conn:
-        conn.connect()
+        # Only these failures happen before request() can send any GET bytes.
+        # Never retry here. A timeout in send/read is an unknown access state.
+        try:
+            conn.connect()
+        except TimeoutError:
+            raise worker.PreSendTransient from None
+        except socket.gaierror as exc:
+            if exc.errno == socket.EAI_AGAIN:
+                raise worker.PreSendTransient from None
+            raise
         conn.auto_open = 0
         remaining(until)
         if on_attempt is not None:
@@ -108,23 +118,28 @@ def fetch(link, until, *, on_attempt=None):
         r = conn.getresponse()
         retry, seconds = wait_hint(r.headers)
         if r.status in (401, 403, 429):
-            raise worker.Limited(f"http_{r.status}", retry, seconds)
+            raise worker.Limited(f"http_{r.status}", retry, seconds, http=r.status)
         if 300 <= r.status < 400:
             location = unquote(r.getheader("Location") or "")
             gates = {m.lastgroup for m in worker.GATE_PATH.finditer(location)}
             for reason in ("redirect_limit", "redirect_auth", "redirect_login"):
                 if reason in gates:
-                    raise worker.Limited(reason, retry, seconds)
+                    raise worker.Limited(reason, retry, seconds, http=r.status)
         if retry != "absent":
-            raise worker.Limited("retry_header", retry, seconds)
+            raise worker.Limited("retry_header", retry, seconds, http=r.status)
         if 300 <= r.status < 400:
-            raise worker.OtherRedirect
-        if r.status != 200:
-            raise worker.OtherResponse
-        html = read_html(r)
+            raise worker.OtherRedirect(http=r.status)
+        if r.status not in (200, 404, 410):
+            raise worker.OtherResponse(http=r.status)
+        try:
+            html = read_html(r)
+        except (OSError, http.client.HTTPException):
+            raise worker.IncompleteRead(http=r.status) from None
         if not html or "\ufffd" in html:
-            raise worker.Unverified
-        return html
+            if r.status != 200:
+                raise worker.OtherResponse(http=r.status)
+            raise worker.Unverified("html_invalid", http=r.status)
+        return worker.Received(r.status, html)
 
 
 def post(endpoint, token, message, until):

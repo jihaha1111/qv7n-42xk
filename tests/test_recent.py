@@ -1,6 +1,8 @@
 """Offline runner, clock, TLS transport and service doubles."""
 
 import json
+import socket
+import ssl
 from email.message import Message
 from email.utils import formatdate
 from pathlib import Path
@@ -50,13 +52,16 @@ def ctx(monkeypatch):
         def connect(self):
             if getattr(state, "expire", False):
                 state.t = recent.END
-            if getattr(state, "fail_connect", False) and self.host != "example.invalid":
-                raise TimeoutError("sensitive")
+            if self.host != "example.invalid" and getattr(state, "connect_errors", []):
+                if failure := state.connect_errors.pop(0):
+                    raise failure
 
         def request(self, method, path, headers, body=None):
             state.calls.append(
                 (method, self.host, path, headers, json.loads(body) if body else None)
             )
+            if method == "GET" and getattr(state, "fail_send", False):
+                raise TimeoutError("sensitive")
 
         def getresponse(self):
             if not state.responses:
@@ -273,7 +278,9 @@ def test_halt_header(ctx, capsys, status, header, reason, retry, delay):
     assert recent.main() == 0
     assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
     (row,) = ctx.calls[-1][-1]["results"]
-    expected = dict(status="limited", stopReason=reason, retryAfter=retry, getAttempts=1)
+    expected = dict(
+        status="limited", stopReason=reason, retryAfter=retry, getAttempts=1, httpStatus=status
+    )
     if delay is not None:
         expected["retrySeconds"] = delay
     assert {k: v for k, v in row.items() if k not in {"id", "user", "observedAt"}} == expected
@@ -324,14 +331,99 @@ def test_middle_stop(ctx, capsys, failure, status, why):
     assert capsys.readouterr() == ("", "")
 
 
-def test_transport_before_send(ctx):
-    ctx.fail_connect = True
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OSError("sensitive"),
+        ssl.SSLError("sensitive"),
+        socket.gaierror(socket.EAI_NONAME, "sensitive"),
+    ],
+)
+def test_transport_before_send(ctx, failure):
+    ctx.connect_errors = [failure]
     ctx.responses = [READY, dict(state="accepted")]
     assert recent.main() == 0
     assert [c[0] for c in ctx.calls] == ["POST", "POST"]
     (row,) = ctx.calls[-1][-1]["results"]
     assert row["status"] == "uncertain" and row["stopReason"] == "transport"
     assert row["getAttempts"] == 0 and "sensitive" not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    "failure", [TimeoutError("sensitive"), socket.gaierror(socket.EAI_AGAIN, "sensitive")]
+)
+@pytest.mark.parametrize("index", [0, 1])
+def test_proven_pre_send_failure_only(ctx, failure, index):
+    ctx.connect_errors = [None] * index + [failure]
+    ctx.responses = [READY, list(PAGES.values())[1 - index].encode(), dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    rows = ctx.calls[-1][-1]["results"]
+    assert rows[1 - index]["status"] == "ok"
+    row = rows[index]
+    assert row["status"] == "error" and row["itemReason"] == "pre_send_transient"
+    assert not set(row) & {
+        "posts",
+        "views",
+        "retryAfter",
+        "stopReason",
+        "httpStatus",
+        "getAttempts",
+    }
+    assert "sensitive" not in json.dumps(rows)
+
+
+def test_send_timeout_never_deferred(ctx):
+    ctx.fail_send = True
+    ctx.responses = [READY, dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["getAttempts"] == 1 and row["stopReason"] == "transport"
+    assert row["status"] == "uncertain" and "itemReason" not in row
+
+
+def test_count_after_mixed_pre_send_and_account_hold(ctx):
+    p, v = JOBS["jobs"]
+    jobs = [
+        dict(p, id="first", user="other"),
+        v,
+        p,
+        dict(p, user="next", id="next"),
+        dict(p, user="last", id="last"),
+    ]
+    link = next(reversed(PAGES))
+    signal = (
+        f'<link rel="canonical" href="{link}"><meta property="og:url" content="{link}">'
+        f"<h1>This profile is private</h1><script>"
+        + json.dumps(
+            dict(
+                code=v["code"],
+                taken_at=v["at"] // 1000,
+                user=dict(username=v["user"], is_private=True),
+            )
+        )
+        + "</script>"
+    )
+    ctx.connect_errors = [TimeoutError()]
+    ctx.responses = [
+        dict(READY, jobs=jobs),
+        signal.encode(),
+        (429, headers("9")),
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "GET", "POST"]
+    rows = ctx.calls[-1][-1]["results"]
+    assert [r.get("itemReason") for r in rows] == [
+        "pre_send_transient",
+        "account_private",
+        "account_held",
+        None,
+    ]
+    assert [r.get("httpStatus") for r in rows] == [None, 200, None, 429]
+    assert rows[-1]["getAttempts"] == 2 and rows[-1]["retrySeconds"] == 9
+    assert "sensitive" not in json.dumps(rows)
 
 
 def test_job_scope():

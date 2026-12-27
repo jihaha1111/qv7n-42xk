@@ -6,8 +6,11 @@ import json
 import re
 import sys
 import time
+from dataclasses import dataclass
+from urllib.parse import unquote
 
 from .browser import status_of
+from .item_evidence import outside_caption, single_resource
 from .model import CODE, ORIGIN, handle, integer, target, url
 from .parse import PATTERNS, Document, dict_or, display_values, metrics, objects, relation, values
 from .view_structure import classify
@@ -52,12 +55,46 @@ LIMIT_REASONS = frozenset(
     }
 )
 MAX_WAIT = 2_147_483_647
+STOP_DETAILS = frozenset(
+    {
+        "html_invalid",
+        "html_refresh",
+        "location_mismatch",
+        "target_missing",
+        "author_mismatch",
+        "relation_unknown",
+        "time_mismatch",
+        "schema_changed",
+        "conflicting_data",
+        "access_ambiguous",
+    }
+)
+ACCOUNT_ERRORS = frozenset({"account_private", "account_unavailable"})
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Received:
+    http: int
+    source: str
+
+
+class PreSendTransient(Exception):
+    """No target request was sent. The scheduler owns any later check."""
 
 
 class Unverified(ValueError):
     """Never return data from an unverified document."""
 
     reason = "unverified"
+
+    def __init__(self, detail="schema_changed", *, http=None):
+        super().__init__()
+        self.http = http
+        self.detail = detail if type(detail) is str and detail in STOP_DETAILS else None
+
+
+class IncompleteRead(Unverified):
+    reason = "transport"
 
 
 class OtherResponse(Unverified):
@@ -75,8 +112,9 @@ class Expired(Exception):
 class Limited(Exception):
     """Stop both job kinds, including on an invalid wait hint."""
 
-    def __init__(self, reason=None, retry="absent", seconds=None):
+    def __init__(self, reason=None, retry="absent", seconds=None, *, http=None):
         super().__init__()
+        self.http = http
         # Omit unknown diagnostics without weakening the halt or echoing input.
         self.fields = {}
         if type(reason) is str and reason in LIMIT_REASONS and type(retry) is str:
@@ -94,20 +132,32 @@ class Page(Document):
         self.active_link = None
         self.bad_links = False
         self.has_base = False
+        self.headings = []
+        self.heading_stack = []
         super().__init__(source)
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == "input" and (a.get("type") or "").lower() == "password":
             raise Limited("password_input")
+        if tag in {"form", "iframe"}:
+            route = a.get("action" if tag == "form" else "src") or ""
+            if match := GATE_PATH.search(unquote(route)):
+                raise Limited(match.lastgroup.replace("redirect_", "page_"))
         if tag == "meta" and (a.get("http-equiv") or "").lower() == "refresh":
-            raise Unverified
+            raise Unverified("html_refresh")
         if tag == "link" and a.get("rel") == "canonical":
             self.locations.append(a.get("href"))
         if tag == "meta" and a.get("property") == "og:url":
             self.locations.append(a.get("content"))
         if tag == "base":
             self.has_base = True
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} or a.get("role") == "heading":
+            if len(self.heading_stack) >= 16:
+                raise Unverified("html_invalid")
+            self.heading_stack.append((tag, len(self.text)))
+        elif self.heading_stack and self.heading_stack[-1][0] == tag:
+            self.heading_stack.append((tag, None))
         if self.track_links and tag == "a" and not self.mode:
             if self.active_link is not None or len(a) != len(attrs):
                 self.bad_links = True
@@ -115,6 +165,10 @@ class Page(Document):
         super().handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
+        if self.heading_stack and self.heading_stack[-1][0] == tag:
+            _, start = self.heading_stack.pop()
+            if start is not None:
+                self.headings.append(" ".join(self.text[start:]))
         if tag == "a" and not self.mode and self.active_link is not None:
             href, start, label = self.active_link
             self.links.append((href, start, len(self.text), label, len(self.labels)))
@@ -174,9 +228,11 @@ class Page(Document):
 def verify_root(post, owner, now):
     author = post["user"]
     if author["username"].lower() != owner:
-        raise Unverified
+        raise Unverified("author_mismatch")
     if author.get("is_private") or author.get("text_post_app_is_private"):
         raise Limited("private_flag")
+    if any(obj.get(key) for obj in (author, post) for key in ("is_deleted", "is_unavailable")):
+        raise Unverified("access_ambiguous")
     info = dict_or(post.get("text_post_app_info"))
     if any(
         obj.get("reply_to_post_id") is not None
@@ -185,14 +241,14 @@ def verify_root(post, owner, now):
         or obj.get("reposted_post") is not None
         for obj in (post, info)
     ):
-        raise Unverified
+        raise Unverified("relation_unknown")
     if relation(post, owner, set()) != "original":
-        raise Unverified
+        raise Unverified("relation_unknown")
     if not CODE.fullmatch(post["code"]):
         raise Unverified
     ts = post["taken_at"]
     if type(ts) is not int or not 0 < ts * 1000 <= now:
-        raise Unverified
+        raise Unverified("time_mismatch")
     return ts * 1000
 
 
@@ -243,7 +299,7 @@ def roots(doc, owner, now):
         if not body.strip() and not row.keys() & {"views", "likes", "replies", "reposts", "quotes"}:
             raise Unverified
         if rows.setdefault(code, row) != row or len(rows) > 12:
-            raise Unverified
+            raise Unverified("conflicting_data")
     if not rows:
         raise Unverified
     return {"status": "ok", "posts": list(rows.values())}
@@ -251,17 +307,19 @@ def roots(doc, owner, now):
 
 def detail(doc, owner, code, expected, now, *, source=None):
     matches = [p for p in objects(doc.scripts) if p.get("code") == code]
-    if not matches or not doc.locations:
-        raise Unverified
+    if not doc.locations:
+        raise Unverified("location_mismatch")
+    if not matches:
+        raise Unverified("target_missing")
     times = {verify_root(p, owner, now) for p in matches}
     if len(times) != 1 or (expected is not None and expected not in times):
-        raise Unverified
+        raise Unverified("time_mismatch")
     at = times.pop()
     result = dict(code=code, at=at)
     for p in matches:
         for k, v in values(p).items():
             if result.setdefault(k, v) != v:
-                raise Unverified
+                raise Unverified("conflicting_data")
     m = metrics(doc, owner, code, initial=doc)
     if m["status"] == "missing":
         return dict(result, status="missing", viewReason=doc.missing_reason())
@@ -295,28 +353,67 @@ def detail(doc, owner, code, expected, now, *, source=None):
     return dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
 
 
-def parse(source, owner, code, expected, now):
-    doc = Page(source, track_links=code is not None)
-    text = " ".join(" ".join(doc.text + doc.labels).split())
-    status = status_of(url(owner, code), 200, text, False)
-    if status != "ok":
-        if status == "challenge" and "일시적으로 차단" in text:
-            raise Limited("page_limit")
-        raise Limited(
-            {
-                "login": "page_login",
-                "private": "page_private",
-                "challenge": "page_auth",
-                "consent": "page_auth",
-            }.get(status, "page_limit")
-        )
+def page_signal(link, text):
+    status = status_of(link, 200, text, False)
     if match := BLOCK.search(text):
-        raise Limited(match.lastgroup)
-    if any(target(link) != (owner, code) for link in doc.locations):
-        raise Unverified
+        return match.lastgroup
+    if status == "ok":
+        return None
+    if status == "challenge" and "일시적으로 차단" in text:
+        return "page_limit"
+    return {
+        "login": "page_login",
+        "private": "page_private",
+        "challenge": "page_auth",
+        "consent": "page_auth",
+    }.get(status, "page_limit")
+
+
+def parse(source, owner, code, expected, now, *, http=200):
+    if http not in (200, 404, 410):
+        raise OtherResponse
+    if not source or not isinstance(source, str) or "\ufffd" in source:
+        raise Unverified("html_invalid")
+    doc = Page(source, track_links=code is not None)
+    link = url(owner, code)
+    text = " ".join(" ".join(doc.text + doc.labels).split())
+    signal = page_signal(link, text)
+    caption = None
+    if signal and http == 200:
+        try:
+            caption = outside_caption(
+                source, doc, owner, code, expected, lambda s: page_signal(link, s)
+            )
+        except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+            caption = None
+    if signal and not caption and signal != "page_private":
+        raise Limited(signal)
+    try:
+        same = all(target(location) == (owner, code) for location in doc.locations)
+    except ValueError:
+        same = False
+    if not same:
+        raise Unverified("location_mismatch")
+    if doc.heading_stack:
+        raise Unverified("html_invalid")
+    reason = single_resource(source, doc, owner, code, expected)
+    if signal and not caption and reason != "account_private":
+        raise Limited(signal)
+    if reason == "unknown":
+        raise Unverified("access_ambiguous")
+    if reason:
+        return dict(status="error", itemReason=reason)
+    if http != 200:
+        raise OtherResponse
     if code is None:
-        return roots(doc, owner, now)
-    return detail(doc, owner, code, expected, now, source=source)
+        result = roots(doc, owner, now)
+        if caption and not any(p["code"] == caption for p in result["posts"]):
+            raise Limited(signal)
+    else:
+        result = detail(doc, owner, code, expected, now, source=source)
+    if caption:
+        result["captionSignal"] = True
+    return result
 
 
 def valid_job(job):
@@ -367,6 +464,7 @@ def run(request, *, reader, clock=time.time):
     results = []
     size = len(encode({"v": 1, "results": []}))
     seen = set()
+    held = set()
     for job in jobs:
         owner, code = job["user"], job.get("code")
         row = dict(id=job["id"], user=owner, status="error")
@@ -376,22 +474,54 @@ def run(request, *, reader, clock=time.time):
                 if "at" in job:
                     row["at"] = job["at"]
             key = ("views", code) if code else ("profile", owner)
-            if key not in seen:
+            if owner in held:
+                row["itemReason"] = "account_held"
+            elif key not in seen:
                 seen.add(key)
                 stage = "transport"
+                http = None
                 try:
                     source = reader(url(owner, code))
+                    if isinstance(source, Received):
+                        http, source = source.http, source.source
                     stage = "unverified"
-                    row.update(parse(source, owner, code, job.get("at"), int(clock() * 1000)))
+                    row.update(
+                        parse(
+                            source,
+                            owner,
+                            code,
+                            job.get("at"),
+                            int(clock() * 1000),
+                            http=http if http is not None else 200,
+                        )
+                    )
+                    if row.get("itemReason") in ACCOUNT_ERRORS:
+                        held.add(owner)
                 except Expired:
                     raise
+                except PreSendTransient:
+                    row["itemReason"] = "pre_send_transient"
                 except Limited as exc:
+                    if exc.http is not None:
+                        http = exc.http
                     row.update(status="limited", **exc.fields)
                 except Unverified as exc:
+                    if exc.http is not None:
+                        http = exc.http
                     row.update(status="uncertain", stopReason=exc.reason, retryAfter="absent")
+                    if exc.reason == "unverified" and exc.detail:
+                        row["stopDetail"] = exc.detail
                 except Exception:
                     # Unknown access, malformed HTML and transport failures all halt the batch.
                     row.update(status="uncertain", stopReason=stage, retryAfter="absent")
+                    if stage == "unverified":
+                        row["stopDetail"] = "schema_changed"
+                if (
+                    row["status"] in ("limited", "uncertain", "error")
+                    and type(http) is int
+                    and 100 <= http <= 599
+                ):
+                    row["httpStatus"] = http
         row["observedAt"] = int(clock() * 1000)
         size += len(encode(row)) + 1
         # Leave room for one final halt row so prior results survive a full pipe.
