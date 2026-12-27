@@ -2,7 +2,7 @@ name: Recent
 on:
   workflow_dispatch:
   schedule:
-    - cron: '4,14,24,34,44,54 * 27-29 12 *'
+    - cron: '4-54/10 * 27-29 12 *'
 
 permissions:
   contents: read

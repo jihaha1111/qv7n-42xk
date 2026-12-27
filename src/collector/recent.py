@@ -17,7 +17,7 @@ from .model import target, url
 
 START = 1798329600000  # 2026-12-27 00:00 UTC
 END = 1798588800000  # 2026-12-30 00:00 UTC, exclusive
-CRON = "4,14,24,34,44,54 * 27-29 12 *"
+CRON = "4-54/10 * 27-29 12 *"
 
 
 def check(condition):
