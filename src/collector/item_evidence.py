@@ -24,6 +24,8 @@ NOTICES = {
         "비공개 프로필",
         "비공개 프로필입니다",
         "비공개 계정입니다",
+        "이 계정은 비공개입니다",
+        "이 프로필은 비공개입니다",
     },
     "account_unavailable": {
         "this account isn't available",
@@ -49,6 +51,12 @@ NOTICES = {
     },
 }
 GENERIC = {
+    "something went wrong",
+    "this content isn't available",
+    "this content isn't available right now",
+    "this content is unavailable",
+    "일시적인 오류가 발생했습니다",
+    "이 콘텐츠를 이용할 수 없습니다",
     "page not found",
     "this page isn't available",
     "this page isn't available right now",

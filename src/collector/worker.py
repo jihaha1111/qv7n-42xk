@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 import sys
 import time
 from dataclasses import dataclass
-from urllib.parse import unquote
 
-from .browser import status_of
+from .access_evidence import LOGIN_TITLES, gate_route, page_signal
 from .detail_header import standalone
-from .item_evidence import exact_page, outside_caption, single_resource
+from .item_evidence import exact_page, notice, outside_caption, single_resource
 from .metric_evidence import (
     DESCRIPTIONS,
     consistent,
@@ -27,25 +25,6 @@ from .view_structure import classify
 MAX_ITEMS = 40
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_LINE = 1024 * 1024
-BLOCK = re.compile(
-    r"(?P<page_auth>captcha|본인 확인)|"
-    r"(?P<page_limit>access denied|too many requests|temporarily blocked|try again later|"
-    r"나중에 다시 시도|잠시 후 다시 시도|너무 자주)|"
-    r"(?P<page_login>로그인해야|로그인이\s*필요|로그인\s*필수|로그인한 사용자만|"
-    r"(?:보려면|보시려면|확인하려면|계속하려면)\s*로그인|"
-    r"로그인\s*(?:후|하면|하고|해서|하여|하시면|한 뒤)\s*(?!더\s*(?:보기|많은))"
-    r"(?:계속|.{0,35}?(?:조회|열람|접근|확인|볼 수|이용))|"
-    r"(?:sign|log)\s*in(?: or sign up)? (?:to (?:continue|unlock|check|show|reveal|"
-    r"(?:see|view|access)\b(?! more\b))|(?:is )?required)|"
-    r"(?:must|need to) (?:log|sign) in|(?:views?|metrics?)\s+requires?\s+(?:a\s+)?login)",
-    re.I,
-)
-GATE_PATH = re.compile(
-    r"(?P<redirect_login>login|signin|accounts)|"
-    r"(?P<redirect_auth>challenge|checkpoint|consent|captcha|verify|two_factor|authwall)|"
-    r"(?P<redirect_limit>blocked|suspended|rate[-_]limit|too_many_requests|access_denied)",
-    re.I,
-)
 LIMIT_REASONS = frozenset(
     {
         "http_401",
@@ -198,12 +177,16 @@ class Page(Document):
             k == "type" and (v or "").strip().lower() == "password" for k, v in attrs
         ):
             raise Limited("password_input")
+        if tag == "input" and any(
+            k == "autocomplete"
+            and {"one-time-code", "current-password"} & set((v or "").lower().split())
+            for k, v in attrs
+        ):
+            raise Limited("page_auth")
         if tag in ROUTE_ATTRIBUTE:
             for key, route in attrs:
-                if key == ROUTE_ATTRIBUTE[tag] and (
-                    match := GATE_PATH.search(unquote(route or ""))
-                ):
-                    raise Limited(match.lastgroup.replace("redirect_", "page_"))
+                if key == ROUTE_ATTRIBUTE[tag] and (gate := gate_route(route or "")):
+                    raise Limited(gate.replace("redirect_", "page_"))
         if tag == "meta" and any(
             k == "http-equiv" and (v or "").strip().lower() == "refresh" for k, v in attrs
         ):
@@ -532,22 +515,6 @@ def detail(doc, owner, code, expected, now, *, source=None):
     return approved
 
 
-def page_signal(link, text):
-    status = status_of(link, 200, text, False)
-    if match := BLOCK.search(text):
-        return match.lastgroup
-    if status == "ok":
-        return None
-    if status == "challenge" and "일시적으로 차단" in text:
-        return "page_limit"
-    return {
-        "login": "page_login",
-        "private": "page_private",
-        "challenge": "page_auth",
-        "consent": "page_auth",
-    }.get(status, "page_limit")
-
-
 def parse(source, owner, code, expected, now, *, http=200):
     if http not in (200, 404, 410):
         raise OtherResponse
@@ -556,17 +523,23 @@ def parse(source, owner, code, expected, now, *, http=200):
     doc = Page(source, track_links=code is not None)
     link = url(owner, code)
     text = " ".join(" ".join(doc.text + doc.labels).split())
+    login_title = any(h.strip().casefold() in LOGIN_TITLES for h in doc.headings)
     signal = page_signal(link, text)
+    notices = {kind for word in doc.text + doc.labels if (kind := notice(word))}
     caption = None
-    if signal and http == 200:
+    if (signal or notices) and http == 200 and not any(notice(word) for word in doc.labels):
         try:
             caption = outside_caption(
-                source, doc, owner, code, expected, lambda s: page_signal(link, s)
+                source, doc, owner, code, expected, lambda s: page_signal(link, s) or notice(s)
             )
         except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
             caption = None
     if signal and not caption and signal != "page_private":
         raise Limited(signal)
+    # A generic page heading alone neither proves mandatory sign-in nor
+    # confirms that a neighboring cached card is publicly accessible.
+    if login_title:
+        raise Unverified("access_ambiguous")
     try:
         same = all(target(location) == (owner, code) for location in doc.locations)
     except ValueError:
@@ -578,7 +551,7 @@ def parse(source, owner, code, expected, now, *, http=200):
     reason = single_resource(source, doc, owner, code, expected)
     if signal and not caption and reason != "account_private":
         raise Limited(signal)
-    if reason == "unknown":
+    if reason == "unknown" or (not caption and notices - {reason}):
         raise Unverified("access_ambiguous")
     if reason:
         return dict(status="error", itemReason=reason)
@@ -589,7 +562,9 @@ def parse(source, owner, code, expected, now, *, http=200):
             raise Unverified("location_mismatch")
         result = roots(doc, owner, now)
         if caption and not any(p["code"] == caption for p in result.get("posts", [])):
-            raise Limited(signal)
+            if signal:
+                raise Limited(signal)
+            raise Unverified("access_ambiguous")
     else:
         result = detail(doc, owner, code, expected, now, source=source)
     if caption:

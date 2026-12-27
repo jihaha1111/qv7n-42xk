@@ -231,6 +231,129 @@ def test_secondary_status_disagrees_with_notice(reason, flag):
     assert row["status"] in ("limited", "uncertain") and "itemReason" not in row
 
 
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "invitation",
+    [
+        "로그인하면 더 많은 내용을 볼 수 있습니다.",
+        "로그인 후 더 많은 게시물을 확인할 수 있어요.",
+        "로그인하시면 더 많은 콘텐츠를 볼 수 있습니다.",
+        "로그인하면더많은글을볼 수 있습니다.",
+        "Log in to see more",
+        "Log in to see more posts",
+        "Sign in to view more",
+        "로그인",
+    ],
+)
+def test_invitation_still_needs_public_record(job, invitation):
+    page = public(job, dict(POST, public_view_count=0), f"<div>{invitation}</div>")
+    calls, rows = run([job, U], [page, public(U, OTHER, "")])
+    assert len(calls) == 2 and rows[0]["status"] == "ok"
+    assert "captionSignal" not in rows[0]
+    assert (rows[0] if job == V else rows[0]["posts"][0])["views"] == 0
+    _, (unknown,) = run([job, U], [f"<div>{invitation}</div>"])
+    assert unknown["status"] == "uncertain" and "views" not in unknown
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "block,reason",
+    [
+        ("<p>Log in to see more metrics</p>", "page_login"),
+        ("<p>로그인하면 더 많은 조회수를 확인할 수 있습니다.</p>", "page_login"),
+        ("<p>이 게시글에 접근하려면 로그인하세요.</p>", "page_login"),
+        ("<p>계속하려면 로그인</p>", "page_login"),
+        ("<h1>Verify your identity</h1>", "page_auth"),
+        ("<p>Confirm it’s you</p>", "page_auth"),
+        ("<p>Verify that you are human.</p>", "page_auth"),
+        ("<i aria-label='Authentication required'></i>", "page_auth"),
+        ("<p>보안 확인이 필요합니다.</p>", "page_auth"),
+        ("<p>추가 인증이 필요합니다.</p>", "page_auth"),
+        ("<input autocomplete='one-time-code'>", "page_auth"),
+        ("<input autocomplete='section-form current-password'>", "page_auth"),
+        ("<p>Rate limit exceeded</p>", "page_limit"),
+        ("<p>Request limit reached</p>", "page_limit"),
+        ("<p>요청 한도를 초과했습니다.</p>", "page_limit"),
+        ("<p>Too many attempts</p>", "page_limit"),
+        ("<p>This account is private.</p>", "page_private"),
+        ("<p>이 계정은 비공개입니다.</p>", "page_private"),
+    ],
+)
+def test_gate_with_stale_public_data_halts(job, block, reason):
+    page = public(job, dict(POST, public_view_count=7), block)
+    calls, (r,) = run([job, U], [page])
+    assert len(calls) == 1 and r["status"] == "limited" and r["stopReason"] == reason
+    assert not {"views", "posts", "captionSignal", "itemReason"} & r.keys()
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "tag", ["<h1>로그인</h1>", "<h2>Log in</h2>", "<div role='heading'>Sign in</div>"]
+)
+def test_login_title_alone_is_not_proof_of_a_gate(job, tag):
+    calls, (r,) = run([job, U], [public(job, dict(POST, public_view_count=7), tag)])
+    assert len(calls) == 1 and r["status"] == "uncertain" and r["stopDetail"] == "access_ambiguous"
+    assert not {"views", "posts", "itemReason"} & r.keys()
+    calls, (r,) = run(
+        [job, U], [public(job, dict(POST, public_view_count=7), tag + "<p>Rate limit exceeded</p>")]
+    )
+    assert len(calls) == 1 and r["status"] == "limited" and r["stopReason"] == "page_limit"
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Something went wrong.",
+        "This page isn’t available.",
+        "This post has been deleted.",
+        "This content is unavailable.",
+        "일시적인 오류가 발생했습니다.",
+        "이 게시물은 삭제되었습니다.",
+    ],
+)
+def test_weak_notice_does_not_authorize_item_hold_or_use_stale_counts(job, text):
+    page = public(job, dict(POST, public_view_count=42), f"<div role='alert'>{text}</div>")
+    calls, (r,) = run([job, U], [page])
+    assert len(calls) == 1 and r["status"] == "uncertain" and r["stopDetail"] == "access_ambiguous"
+    assert not {"views", "posts", "captionSignal", "itemReason"} & r.keys()
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Verify your identity",
+        "Rate limit exceeded",
+        "이 게시물은 삭제되었습니다.",
+        "이 계정은 비공개입니다.",
+        "Something went wrong.",
+        "Authentication required",
+    ],
+)
+def test_verified_caption_does_not_become_a_gate_or_mute_a_real_gate(job, text):
+    page = public(job).replace(CAPTION, text)
+    calls, rows = run([job, U], [page, public(U, OTHER, "")])
+    assert len(calls) == 2 and rows[0]["status"] == "ok" and rows[0]["captionSignal"] is True
+    calls, (r,) = run([job, U], [page + "<i aria-label='Authentication required'></i>"])
+    assert len(calls) == 1 and r["status"] in ("uncertain", "limited") and "captionSignal" not in r
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "<input autocomplete='one-time-code'>",
+        "<h1>Sign in to continue</h1>",
+        "<p>Rate limit reached</p>",
+        "<p>Log in to see more metrics</p>",
+        "<p>Verify your identity</p>",
+    ],
+)
+def test_account_hold_cannot_hide_additional_authentication_or_limit(gate):
+    calls, (r,) = run([V, P], [blocked("account_private") + gate])
+    assert calls == [KEY] and r["status"] == "limited" and "itemReason" not in r
+
+
 @pytest.mark.parametrize(
     "page,detail",
     [

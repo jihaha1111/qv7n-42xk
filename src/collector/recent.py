@@ -11,9 +11,10 @@ import sys
 import time
 from contextlib import closing
 from email.utils import format_datetime, parsedate_to_datetime
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from . import worker
+from .access_evidence import gate_route
 from .direct import MAX_BYTES, read_html
 from .model import target, url
 
@@ -131,11 +132,9 @@ def fetch(link, until, *, on_attempt=None):
         if r.status in (401, 403, 429):
             raise worker.Limited(f"http_{r.status}", retry, seconds, http=r.status)
         if 300 <= r.status < 400:
-            location = unquote(r.getheader("Location") or "")
-            gates = {m.lastgroup for m in worker.GATE_PATH.finditer(location)}
-            for reason in ("redirect_limit", "redirect_auth", "redirect_login"):
-                if reason in gates:
-                    raise worker.Limited(reason, retry, seconds, http=r.status)
+            location = r.getheader("Location") or ""
+            if reason := gate_route(location):
+                raise worker.Limited(reason, retry, seconds, http=r.status)
         if retry != "absent":
             raise worker.Limited("retry_header", retry, seconds, http=r.status)
         if 300 <= r.status < 400:

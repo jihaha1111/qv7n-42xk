@@ -270,6 +270,16 @@ def headers(*values, location=None):
         (307, headers(location="/accounts/%6Cogin?sensitive"), "redirect_login", "absent", None),
         (302, headers(location="/accounts/checkpoint?sensitive"), "redirect_auth", "absent", None),
         (302, headers("7", location="/rate_limit?sensitive"), "redirect_limit", "seconds", 7),
+        (302, headers(location="/sign-in"), "redirect_login", "absent", None),
+        (302, headers(location="/two-factor"), "redirect_auth", "absent", None),
+        (302, headers(location="/@mock?login_required=1"), "redirect_login", "absent", None),
+        (
+            302,
+            headers(location="https://accounts.example.invalid/"),
+            "redirect_login",
+            "absent",
+            None,
+        ),
         (307, headers("2", location="/sensitive"), "retry_header", "seconds", 2),
     ],
 )
@@ -293,6 +303,8 @@ def test_halt_header(ctx, capsys, status, header, reason, retry, delay):
     [
         (TimeoutError("sensitive"), "uncertain", "transport"),
         ((302, headers(location="/sensitive")), "uncertain", "redirect_other"),
+        ((302, headers(location="/@loginwriter")), "uncertain", "redirect_other"),
+        ((302, headers(location="/@writer/post/verify")), "uncertain", "redirect_other"),
         ((404, b"sensitive"), "uncertain", "http_other"),
         (b"<meta http-equiv=refresh>sensitive", "uncertain", "unverified"),
         (b"invalid sensitive", "uncertain", "unverified"),
