@@ -9,6 +9,7 @@ import re
 import sys
 import time
 from contextlib import closing
+from email.utils import format_datetime, parsedate_to_datetime
 from urllib.parse import unquote, urlsplit
 
 from . import worker
@@ -62,13 +63,39 @@ def connect(parts, until):
     return http.client.HTTPSConnection(parts.hostname, port=parts.port, timeout=remaining(until))
 
 
-def fetch(link, until):
+def wait_hint(headers):
+    """Summarize one delay or canonical HTTP date without keeping the header."""
+    values = headers.get_all("Retry-After", [])
+    if not values:
+        return "absent", None
+    if len(values) != 1 or not isinstance(values[0], str):
+        return "invalid", None
+    value = values[0].strip(" \t")
+    if re.fullmatch("[0-9]+", value):
+        digits = value.lstrip("0") or "0"
+        if len(digits) <= 10 and int(digits) <= worker.MAX_WAIT:
+            return "seconds", int(digits)
+    elif re.fullmatch(r"[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9:]{8} GMT", value):
+        try:
+            stamp = parsedate_to_datetime(value)
+            if format_datetime(stamp, usegmt=True) == value:
+                delay = max(0, int(stamp.timestamp()) - now() // 1000)
+                if delay <= worker.MAX_WAIT:
+                    return "date", delay
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return "invalid", None
+
+
+def fetch(link, until, *, on_attempt=None):
     parts = urlsplit(link)
     check(link == url(*target(link)))
     with closing(connect(parts, until)) as conn:
         conn.connect()
         conn.auto_open = 0
         remaining(until)
+        if on_attempt is not None:
+            on_attempt()
         conn.request(
             "GET",
             parts.path,
@@ -79,14 +106,21 @@ def fetch(link, until):
             },
         )
         r = conn.getresponse()
-        if r.status in (401, 403, 429) or r.headers.get_all("Retry-After", []):
-            raise worker.Limited
-        if 300 <= r.status < 400 and worker.GATE_PATH.search(
-            unquote(r.getheader("Location") or "")
-        ):
-            raise worker.Limited
+        retry, seconds = wait_hint(r.headers)
+        if r.status in (401, 403, 429):
+            raise worker.Limited(f"http_{r.status}", retry, seconds)
+        if 300 <= r.status < 400:
+            location = unquote(r.getheader("Location") or "")
+            gates = {m.lastgroup for m in worker.GATE_PATH.finditer(location)}
+            for reason in ("redirect_limit", "redirect_auth", "redirect_login"):
+                if reason in gates:
+                    raise worker.Limited(reason, retry, seconds)
+        if retry != "absent":
+            raise worker.Limited("retry_header", retry, seconds)
+        if 300 <= r.status < 400:
+            raise worker.OtherRedirect
         if r.status != 200:
-            raise worker.Unverified
+            raise worker.OtherResponse
         html = read_html(r)
         if not html or "\ufffd" in html:
             raise worker.Unverified
@@ -134,11 +168,20 @@ def exchange(send, read):
     check(type(until) is int and isinstance(reply["jobs"], list) and 1 <= len(reply["jobs"]) <= 20)
     remaining(until)
 
+    attempts = 0
+
+    def count_get():
+        nonlocal attempts
+        attempts += 1
+
     def reader(link):
         remaining(until)
-        return read(link, until)
+        return read(link, until, on_attempt=count_get)
 
     result = worker.run({"v": reply["v"], "jobs": reply["jobs"]}, reader=reader)
+    rows = result["results"]
+    if rows and rows[-1]["status"] in ("limited", "uncertain"):
+        rows[-1]["getAttempts"] = attempts
     remaining(until)
     ack = send(dict(op="receive", batch=batch, **meta, **result), until)
     check(ack.get("state") == "accepted")

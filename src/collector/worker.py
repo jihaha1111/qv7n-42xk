@@ -16,26 +16,56 @@ MAX_ITEMS = 40
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_LINE = 1024 * 1024
 BLOCK = re.compile(
-    r"captcha|access denied|too many requests|temporarily blocked|try again later|"
-    r"나중에 다시 시도|잠시 후 다시 시도|본인 확인|너무 자주|"
-    r"로그인해야|로그인이\s*필요|로그인\s*필수|로그인한 사용자만|"
+    r"(?P<page_auth>captcha|본인 확인)|"
+    r"(?P<page_limit>access denied|too many requests|temporarily blocked|try again later|"
+    r"나중에 다시 시도|잠시 후 다시 시도|너무 자주)|"
+    r"(?P<page_login>로그인해야|로그인이\s*필요|로그인\s*필수|로그인한 사용자만|"
     r"(?:보려면|보시려면|확인하려면|계속하려면)\s*로그인|"
     r"로그인\s*(?:후|하면|하고|해서|하여|하시면|한 뒤)\s*(?!더\s*(?:보기|많은))"
     r"(?:계속|.{0,35}?(?:조회|열람|접근|확인|볼 수|이용))|"
     r"(?:sign|log)\s*in(?: or sign up)? (?:to (?:continue|unlock|check|show|reveal|"
     r"(?:see|view|access)\b(?! more\b))|(?:is )?required)|"
-    r"(?:must|need to) (?:log|sign) in|(?:views?|metrics?)\s+requires?\s+(?:a\s+)?login",
+    r"(?:must|need to) (?:log|sign) in|(?:views?|metrics?)\s+requires?\s+(?:a\s+)?login)",
     re.I,
 )
 GATE_PATH = re.compile(
-    r"login|signin|accounts|challenge|checkpoint|consent|captcha|blocked|verify|"
-    r"suspended|rate[-_]limit|too_many_requests|access_denied|two_factor|authwall",
+    r"(?P<redirect_login>login|signin|accounts)|"
+    r"(?P<redirect_auth>challenge|checkpoint|consent|captcha|verify|two_factor|authwall)|"
+    r"(?P<redirect_limit>blocked|suspended|rate[-_]limit|too_many_requests|access_denied)",
     re.I,
 )
+LIMIT_REASONS = frozenset(
+    {
+        "http_401",
+        "http_403",
+        "http_429",
+        "retry_header",
+        "redirect_login",
+        "redirect_auth",
+        "redirect_limit",
+        "password_input",
+        "page_login",
+        "page_auth",
+        "page_private",
+        "page_limit",
+        "private_flag",
+    }
+)
+MAX_WAIT = 2_147_483_647
 
 
 class Unverified(ValueError):
     """Never return data from an unverified document."""
+
+    reason = "unverified"
+
+
+class OtherResponse(Unverified):
+    reason = "http_other"
+
+
+class OtherRedirect(Unverified):
+    reason = "redirect_other"
 
 
 class Expired(Exception):
@@ -44,6 +74,16 @@ class Expired(Exception):
 
 class Limited(Exception):
     """Stop both job kinds, including on an invalid wait hint."""
+
+    def __init__(self, reason=None, retry="absent", seconds=None):
+        super().__init__()
+        # Omit unknown diagnostics without weakening the halt or echoing input.
+        self.fields = {}
+        if type(reason) is str and reason in LIMIT_REASONS and type(retry) is str:
+            if retry in ("absent", "invalid") and seconds is None:
+                self.fields = dict(stopReason=reason, retryAfter=retry)
+            elif retry in ("seconds", "date") and type(seconds) is int and 0 <= seconds <= MAX_WAIT:
+                self.fields = dict(stopReason=reason, retryAfter=retry, retrySeconds=seconds)
 
 
 class Page(Document):
@@ -59,7 +99,7 @@ class Page(Document):
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == "input" and (a.get("type") or "").lower() == "password":
-            raise Limited
+            raise Limited("password_input")
         if tag == "meta" and (a.get("http-equiv") or "").lower() == "refresh":
             raise Unverified
         if tag == "link" and a.get("rel") == "canonical":
@@ -136,7 +176,7 @@ def verify_root(post, owner, now):
     if author["username"].lower() != owner:
         raise Unverified
     if author.get("is_private") or author.get("text_post_app_is_private"):
-        raise Limited
+        raise Limited("private_flag")
     info = dict_or(post.get("text_post_app_info"))
     if any(
         obj.get("reply_to_post_id") is not None
@@ -258,8 +298,20 @@ def detail(doc, owner, code, expected, now, *, source=None):
 def parse(source, owner, code, expected, now):
     doc = Page(source, track_links=code is not None)
     text = " ".join(" ".join(doc.text + doc.labels).split())
-    if status_of(url(owner, code), 200, text, False) != "ok" or BLOCK.search(text):
-        raise Limited
+    status = status_of(url(owner, code), 200, text, False)
+    if status != "ok":
+        if status == "challenge" and "일시적으로 차단" in text:
+            raise Limited("page_limit")
+        raise Limited(
+            {
+                "login": "page_login",
+                "private": "page_private",
+                "challenge": "page_auth",
+                "consent": "page_auth",
+            }.get(status, "page_limit")
+        )
+    if match := BLOCK.search(text):
+        raise Limited(match.lastgroup)
     if any(target(link) != (owner, code) for link in doc.locations):
         raise Unverified
     if code is None:
@@ -326,21 +378,32 @@ def run(request, *, reader, clock=time.time):
             key = ("views", code) if code else ("profile", owner)
             if key not in seen:
                 seen.add(key)
+                stage = "transport"
                 try:
                     source = reader(url(owner, code))
+                    stage = "unverified"
                     row.update(parse(source, owner, code, job.get("at"), int(clock() * 1000)))
                 except Expired:
                     raise
-                except Limited:
-                    row["status"] = "limited"
+                except Limited as exc:
+                    row.update(status="limited", **exc.fields)
+                except Unverified as exc:
+                    row.update(status="uncertain", stopReason=exc.reason, retryAfter="absent")
                 except Exception:
                     # Unknown access, malformed HTML and transport failures all halt the batch.
-                    row["status"] = "uncertain"
+                    row.update(status="uncertain", stopReason=stage, retryAfter="absent")
         row["observedAt"] = int(clock() * 1000)
         size += len(encode(row)) + 1
         # Leave room for one final halt row so prior results survive a full pipe.
-        if size > MAX_RESPONSE - 8192:
-            row = dict(id=row["id"], user=owner, status="uncertain", observedAt=row["observedAt"])
+        if size > MAX_RESPONSE - 8192 and row["status"] not in ("limited", "uncertain"):
+            row = dict(
+                id=row["id"],
+                user=owner,
+                status="uncertain",
+                observedAt=row["observedAt"],
+                stopReason="response_size",
+                retryAfter="absent",
+            )
         results.append(row)
         if row["status"] in ("limited", "uncertain"):
             break

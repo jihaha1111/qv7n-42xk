@@ -406,3 +406,28 @@ def test_response_limit_stops_before_next_job(monkeypatch):
     monkeypatch.setattr(worker, "MAX_RESPONSE", 8500)
     (row,) = execute([P, V], html(dict(ROOT, caption=dict(text="x" * 500))))
     assert row["status"] == "uncertain" and "posts" not in row
+    assert row["stopReason"] == "response_size"
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_private_author_halts_both(detail):
+    post = dict(ROOT, user=dict(username=NAME, is_private=True))
+    (row,) = execute([V, P] if detail else [P, V], html(post, detail=detail))
+    assert row["status"] == "limited" and row["stopReason"] == "private_flag"
+    assert "getAttempts" not in row and "viewReason" not in row
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        worker.Limited("sensitive"),
+        worker.Limited("http_429", "sensitive"),
+        worker.Limited("http_429", "seconds", "sensitive"),
+        worker.Limited("http_429", "seconds", True),
+        worker.Limited(),
+    ],
+)
+def test_unknown_diagnostics_preserve_stop(error):
+    (row,) = execute([V, P], error)
+    assert row["status"] == "limited" and "sensitive" not in json.dumps(row)
+    assert not set(row) & {"stopReason", "retryAfter", "retrySeconds"}

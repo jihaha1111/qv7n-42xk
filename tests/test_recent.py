@@ -2,6 +2,7 @@
 
 import json
 from email.message import Message
+from email.utils import formatdate
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,6 +50,8 @@ def ctx(monkeypatch):
         def connect(self):
             if getattr(state, "expire", False):
                 state.t = recent.END
+            if getattr(state, "fail_connect", False) and self.host != "example.invalid":
+                raise TimeoutError("sensitive")
 
         def request(self, method, path, headers, body=None):
             state.calls.append(
@@ -62,6 +65,8 @@ def ctx(monkeypatch):
             if isinstance(data, Exception):
                 raise data
             status, data = data if isinstance(data, tuple) else (200, data)
+            if isinstance(data, Message):
+                return SimpleNamespace(headers=data, status=status, getheader=data.get)
             raw = data if isinstance(data, bytes) else worker.encode(data)
             h = Message()
             h["Content-Type"] = "text/html" if isinstance(data, bytes) else "application/json"
@@ -102,6 +107,8 @@ def test_ready(ctx, event, capsys):
     data = ctx.calls[-1][-1]
     assert data == dict(op="receive", **META, batch="one", v=1, results=data["results"])
     p, v = data["results"]
+    for row in (p, v):
+        assert not set(row) & {"stopReason", "retryAfter", "retrySeconds", "getAttempts"}
     assert p["status"] == v["status"] == "ok" and v["views"] == 123
     assert "viewReason" not in p and v["viewReason"] == "matched_id"
     assert "viewStructure" not in p and "viewStructure" not in v
@@ -179,7 +186,8 @@ def test_expiry_during_batch(ctx):
         calls.append(data["op"])
         return READY
 
-    def read(link, until):
+    def read(link, until, *, on_attempt):
+        on_attempt()
         calls.append("get")
         ctx.t = until
         return PAGES[link]
@@ -226,6 +234,104 @@ def test_halt_no_retry(ctx, ack, success, capsys):
     (row,) = ctx.calls[-1][-1]["results"]
     assert row["status"] == "limited"
     assert capsys.readouterr() == ("", "")
+
+
+def headers(*values, location=None):
+    msg = Message()
+    for value in values:
+        msg["Retry-After"] = value
+    if location is not None:
+        msg["Location"] = location
+    return msg
+
+
+@pytest.mark.parametrize(
+    "status,header,reason,retry,delay",
+    [
+        (401, headers(), "http_401", "absent", None),
+        (403, headers(""), "http_403", "invalid", None),
+        (429, headers("0"), "http_429", "seconds", 0),
+        (429, headers("  0031\t"), "http_429", "seconds", 31),
+        (429, headers("120", "120"), "http_429", "invalid", None),
+        (429, headers("sensitive"), "http_429", "invalid", None),
+        (429, headers("9" * 5000), "http_429", "invalid", None),
+        (403, headers(formatdate(START // 1000 + 45, usegmt=True)), "http_403", "date", 45),
+        (200, headers("45"), "retry_header", "seconds", 45),
+        (503, headers(formatdate(START // 1000 - 1, usegmt=True)), "retry_header", "date", 0),
+        (503, headers("2147483648"), "retry_header", "invalid", None),
+        (503, headers("2147483647"), "retry_header", "seconds", 2147483647),
+        (503, headers("Sun, 31 Feb 2027 09:09:09 GMT"), "retry_header", "invalid", None),
+        (503, headers("Sun, 27 Dec 2026 00:01:59 GMT sensitive"), "retry_header", "invalid", None),
+        (307, headers(location="/accounts/%6Cogin?sensitive"), "redirect_login", "absent", None),
+        (302, headers(location="/accounts/checkpoint?sensitive"), "redirect_auth", "absent", None),
+        (302, headers("7", location="/rate_limit?sensitive"), "redirect_limit", "seconds", 7),
+        (307, headers("2", location="/sensitive"), "retry_header", "seconds", 2),
+    ],
+)
+def test_halt_header(ctx, capsys, status, header, reason, retry, delay):
+    ctx.responses = [READY, (status, header), dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    expected = dict(status="limited", stopReason=reason, retryAfter=retry, getAttempts=1)
+    if delay is not None:
+        expected["retrySeconds"] = delay
+    assert {k: v for k, v in row.items() if k not in {"id", "user", "observedAt"}} == expected
+    assert "sensitive" not in json.dumps(ctx.calls[-1][-1])
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "failure,status,why",
+    [
+        (TimeoutError("sensitive"), "uncertain", "transport"),
+        ((302, headers(location="/sensitive")), "uncertain", "redirect_other"),
+        ((404, b"sensitive"), "uncertain", "http_other"),
+        (b"<meta http-equiv=refresh>sensitive", "uncertain", "unverified"),
+        (b"invalid sensitive", "uncertain", "unverified"),
+        (b"<input type=password>sensitive", "limited", "password_input"),
+        (b"Log in to continue sensitive", "limited", "page_login"),
+        (b"Login required sensitive", "limited", "page_login"),
+        (b"<i aria-label='Verify you are human'>sensitive", "limited", "page_auth"),
+        (b"captcha sensitive", "limited", "page_auth"),
+        (b"this profile is private sensitive", "limited", "page_private"),
+        (b"Too many requests sensitive", "limited", "page_limit"),
+        ("일시적으로 차단 sensitive".encode(), "limited", "page_limit"),
+    ],
+)
+def test_middle_stop(ctx, capsys, failure, status, why):
+    p, v = JOBS["jobs"]
+    batch = dict(
+        READY,
+        jobs=[
+            p,
+            dict(p, id="dup"),
+            dict(v, id="bad", slot=72),
+            v,
+            dict(p, id="after", user="other"),
+        ],
+    )
+    ctx.responses = [batch, next(iter(PAGES.values())).encode(), failure, dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "GET", "POST"]
+    rows = ctx.calls[-1][-1]["results"]
+    assert [r["status"] for r in rows] == ["ok", "error", "error", status]
+    assert all("stopReason" not in r and "getAttempts" not in r for r in rows[:-1])
+    assert rows[-1]["id"] == v["id"] and rows[-1]["stopReason"] == why
+    assert rows[-1]["getAttempts"] == 2 and rows[-1]["retryAfter"] == "absent"
+    assert "retrySeconds" not in rows[-1] and "views" not in rows[-1]
+    assert "sensitive" not in json.dumps(rows)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_transport_before_send(ctx):
+    ctx.fail_connect = True
+    ctx.responses = [READY, dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["status"] == "uncertain" and row["stopReason"] == "transport"
+    assert row["getAttempts"] == 0 and "sensitive" not in json.dumps(row)
 
 
 def test_job_scope():
