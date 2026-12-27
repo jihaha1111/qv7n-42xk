@@ -6,7 +6,8 @@ from datetime import datetime
 
 from .detail_header import caption, clean, inside, link_key, standalone, unsafe
 from .item_evidence import exact_page
-from .parse import dict_or, display_values, objects
+from .model import MULT, ORIGIN, target
+from .parse import PATTERNS, dict_or, display_values, objects
 from .post_fields import sponsored
 from .view_structure import Layout, script_position
 from .visibility import hidden_evidence
@@ -16,6 +17,42 @@ DESCRIPTIONS = ("description", "og:description", "twitter:description", "og:titl
 
 def primary_record(doc, code, matches):
     return not any(sponsored(p) for p in matches) and script_position(doc.scripts, code) != "nested"
+
+
+def _compatible_label(value, count):
+    """Check a known exact count against a display. Never infer an exact value."""
+    for other, approx in display_values(value):
+        if other == count:
+            continue
+        if not approx or not count or not other:
+            return False
+        token = next((m.group(1) for p in PATTERNS if (m := p.search(value))), "")
+        if not token or not (scale := MULT.get(token[-1].lower())):
+            return False
+        decimals = len(token[:-1].strip().partition(".")[2])
+        diff = (count - other) * 10**decimals
+        # Reject when neither rounding to nearest nor truncating to the
+        # displayed place can account for the discrepancy.
+        if 2 * diff < -scale or diff >= scale:
+            return False
+    return True
+
+
+def linked_dispute(doc, expected, count):
+    """A separate standalone metric inside the same permalink can refute a count."""
+    for href, start, end, first, last in doc.links:
+        if not href:
+            continue
+        try:
+            key = target(ORIGIN + href if href.startswith("/") and not doc.has_base else href)
+        except ValueError:
+            continue
+        if key != expected:
+            continue
+        for value in (" ".join(doc.text[start:end]), *doc.labels[first:last]):
+            if standalone(value) and not _compatible_label(value, count):
+                return True
+    return False
 
 
 def consistent(doc, candidate):
@@ -38,6 +75,31 @@ def _source(layout, basis, candidate):
         return nodes[0]
     # A sentence containing a matching substring is not a standalone metric.
     nodes = [(i, word) for i, word in enumerate(layout.words) if display_values(word)]
+    if not nodes:
+        # A split label requires a closed, dedicated metric link. Its card
+        # still has to pass the same independent proof as an unsplit label.
+        links = [
+            n
+            for n in layout.elements
+            if n.tag == "a"
+            and 2 <= n.end - n.start <= 4
+            and standalone(" ".join(layout.words[n.start : n.end]), candidate)
+        ]
+        if len(links) != 1:
+            return None
+        link = links[0]
+        pieces = [n for n in layout.elements if n is not link and inside(n, link)]
+        if any(
+            n.tag not in {"span", "bdi", "strong", "b"}
+            or unsafe(n)
+            or n.card()
+            or n.heading()
+            or "aria-label" in n.attrs
+            or "role" in n.attrs
+            for n in pieces
+        ) or hidden_evidence(layout, pieces):
+            return None
+        return link
     if len(nodes) != 1 or not standalone(nodes[0][1], candidate):
         return None
     pos = nodes[0][0]
@@ -104,34 +166,60 @@ def _owned_link(layout, node, doc, expected, at):
     )
 
 
+def _visible(layout, doc, expected, at, candidate, channel, mixed):
+    node = _source(layout, channel, candidate)
+    if node is None or any(
+        unsafe(n) or n.tag in {"pre", "code", "blockquote", "textarea", "q"} for n in node.lineage()
+    ):
+        return False
+    if hidden_evidence(layout, [node]):
+        return False
+    split = channel == "label" and node.end > node.start + 1
+    if channel == "label":
+        link = next((n for n in node.lineage() if n.tag == "a"), None)
+        if link and not standalone(" ".join(layout.words[link.start : link.end]), candidate):
+            return False
+    if split or mixed or any(n.card() for n in node.lineage()):
+        return _owned_link(layout, node, doc, expected, at)
+    return all(
+        n.tag != "a" or not inside(node, n) or link_key(n) == expected for n in layout.elements
+    )
+
+
 def supported(source, doc, expected, at, candidate, basis, mixed):
-    """Confirm a lone UI value or a metric explicitly tied to the target card."""
+    """Check every displayed channel, including when description wins priority."""
     if not source or doc.bad_links or doc.active_link is not None or doc.has_base:
         return False
     if basis == "description":
         labels = [v for v in doc.descriptions if display_values(v)]
-        return bool(labels) and all(standalone(v, candidate) for v in labels) and not mixed
+        if not labels or mixed or not all(standalone(v, candidate) for v in labels):
+            return False
     try:
         layout = Layout(source, doc.text)
         if layout.ambiguous:
             return False
-        node = _source(layout, basis, candidate)
-        if node is None or any(
-            unsafe(n) or n.tag in {"pre", "code", "blockquote", "textarea", "q"}
-            for n in node.lineage()
-        ):
-            return False
-        if hidden_evidence(layout, [node]):
-            return False
-        if mixed or any(n.card() for n in node.lineage()):
-            return _owned_link(layout, node, doc, expected, at)
-        for n in layout.elements:
-            if n.tag == "a":
-                link = link_key(n)
-                if (link and link[1] and link != expected) or (
-                    inside(node, n) and link != expected
-                ):
+        if not mixed:
+            for n in layout.elements:
+                if n.tag == "a" and (link := link_key(n)) and link[1] and link != expected:
                     return False
-        return True
+        channels = []
+        if any(display_values(text) for text in doc.labels):
+            channels.append("accessibility")
+        text = " ".join(doc.text)
+        if display_values(text):
+            if (
+                sum(
+                    1
+                    for pattern in PATTERNS
+                    for m in pattern.finditer(text)
+                    if display_values(m.group())
+                )
+                != 1
+            ):
+                return False
+            channels.append("label")
+        if basis != "description" and basis not in channels:
+            return False
+        return all(_visible(layout, doc, expected, at, candidate, k, mixed) for k in channels)
     except (KeyError, IndexError, ValueError, TypeError, OverflowError, RecursionError):
         return False

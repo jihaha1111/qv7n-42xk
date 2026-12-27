@@ -15,6 +15,7 @@ from .item_evidence import exact_page, outside_caption, single_resource
 from .metric_evidence import (
     DESCRIPTIONS,
     consistent,
+    linked_dispute,
     primary_record,
     supported,
 )
@@ -501,7 +502,9 @@ def detail(doc, owner, code, expected, now, *, source=None):
     approved = dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
     withheld = dict(result, status="missing", viewReason="conflicting")
     if basis == "matched_id":
-        return approved if primary else withheld
+        return (
+            approved if primary and not linked_dispute(doc, (owner, code), m["views"]) else withheld
+        )
     if basis not in ("description", "accessibility", "label"):
         raise Unverified
     candidate = (m["views"], m["approx"])

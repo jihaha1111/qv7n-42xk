@@ -205,3 +205,120 @@ def test_continuation_repeated_as_group_head_cannot_become_original():
     page = f'<link rel="canonical" href="{PROFILE}"><script>' + json.dumps(groups) + "</script>"
     r = worker.parse(page, USER, None, None, (AT + 1000) * 1000)
     assert [post["code"] for post in r["posts"]] == [KEY]
+
+
+@pytest.mark.parametrize("posts", [[POST], [POST, EXTRA]])
+@pytest.mark.parametrize(
+    "markup,n,approx",
+    [
+        ("<span>0</span><span>views</span>", 0, False),
+        ("<bdi>123</bdi> views", 123, False),
+        ("<span>1.2</span><strong>K</strong> views", 1200, True),
+        ("<span>조회수</span><b>1.2만</b><span>회</span>", 12000, True),
+        ("<span>조회수:</span><span>2,123</span>", 2123, False),
+        ("<span>2,123</span><span>회 조회</span>", 2123, False),
+    ],
+)
+def test_split_label_in_verified_link(posts, markup, n, approx):
+    link = f'<a href="{LINK}">{markup}</a>'
+    row = read(ARTICLE.replace(COUNT, link), posts)
+    assert row["status"] == "ok" and row["viewReason"] == "label"
+    assert row["views"] == n and row["approx"] == approx
+    missing(read(link, posts))
+    missing(read(ARTICLE.replace(COUNT, link.replace(LINK, OTHER)), posts))
+
+
+@pytest.mark.parametrize("posts", [[POST], [POST, EXTRA]])
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<span>1</span><span>20 views</span>",
+        "<span>120</span><span hidden>views</span>",
+        "<span>120</span><strong role='button'>views</strong>",
+        "<span>120</span><i>views</i>",
+        "<span>120</span><span class='ad'>views</span>",
+        "<span>120</span><span aria-label='120 views'>views</span>",
+        "<span>120</span><span>views</span> today",
+        "<span>120</span><span>views</span><img src='x'>",
+        "<span>120</span><span>views</span><span>120</span><span>views</span>",
+        "<span>120</span><button>views</button>",
+        "<span>120</span></a><a>views",
+    ],
+)
+def test_split_count_cannot_cross_an_ambiguous_boundary(posts, markup):
+    link = f'<a href="{LINK}">{markup}</a>'
+    missing(read(ARTICLE.replace(COUNT, link), posts))
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        f'<a href="{OTHER}">120 views</a>',
+        "<p hidden>120 views</p>",
+        "<blockquote>120 views</blockquote>",
+        '<div class="recommendation">120 views</div>',
+        '<span aria-label="120 views" aria-hidden="true"></span>',
+        "<span>120 views</span><span>120 views</span>",
+    ],
+)
+def test_matching_description_does_not_override_unsafe_ownership(markup):
+    missing(read('<meta property="og:description" content="120 views">' + markup))
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<meta property="og:description" content="120 views"><span>120 views</span>',
+        '<span aria-label="120 views">120 views</span>',
+    ],
+)
+def test_clean_agreeing_channels(markup):
+    row = read(markup)
+    assert row["status"] == "ok" and row["views"] == 120
+
+
+@pytest.mark.parametrize(
+    "value,n", [("120 views", 0), ("0 views", 123), ("1.2K views", 0), ("123 views", 120)]
+)
+@pytest.mark.parametrize("channel", ["label", "accessibility"])
+def test_same_target_link_can_disprove_structured_number(value, n, channel):
+    link = (
+        f'<a href="{LINK}">{value}</a>'
+        if channel == "label"
+        else f'<a href="{LINK}" aria-label="{value}"></a>'
+    )
+    posts = [dict(POST, public_view_count=n), EXTRA]
+    missing(read(link, posts))
+    row = read(link.replace(LINK, OTHER), posts)
+    assert row["status"] == "ok" and row["views"] == n
+
+
+def test_exact_count_agrees_with_rounded_surface():
+    row = read(f'<a href="{LINK}">1.2K views</a>', [dict(POST, public_view_count=1214)])
+    assert row["status"] == "ok" and row["views"] == 1214 and row["approx"] is False
+
+
+@pytest.mark.parametrize(
+    "label,count,valid",
+    [
+        ("1.2K views", 1150, True),
+        ("1.2K views", 1149, False),
+        ("1.2K views", 1299, True),
+        ("1.2K views", 1300, False),
+        ("조회수 1.20만 회", 12053, True),
+        ("조회수 1.20만 회", 13000, False),
+        ("조회수 1.2만", 11999, True),
+        ("조회수 1.2만", 1200, False),
+        ("1.2K views", 0, False),
+        ("0.0K views", 1, False),
+        ("0.0K views", 0, True),
+        ("1.2M views", 1200, False),
+        ("1.2M views", 1210000, True),
+    ],
+)
+def test_reject_incompatible_units(label, count, valid):
+    row = read(f'<a href="{LINK}">{label}</a>', [dict(POST, view_count=count)])
+    if valid:
+        assert row["status"] == "ok" and row["views"] == count and row["approx"] is False
+    else:
+        missing(row)
