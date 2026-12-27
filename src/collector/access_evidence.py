@@ -73,3 +73,92 @@ def page_signal(link, text):
     if status == "private" or PRIVATE.search(text):
         return "page_private"
     return None if status == "ok" else "page_limit"
+
+
+# Only explicit response envelopes are machine errors. Never search the raw
+# serialized page, display strings, translations or arbitrary nested messages.
+ERROR_SIGNALS = {
+    "login_required": "page_login",
+    "login_needed": "page_login",
+    "authentication_required": "page_auth",
+    "challenge_required": "page_auth",
+    "checkpoint_required": "page_auth",
+    "verification_required": "page_auth",
+    "two_factor_required": "page_auth",
+    "captcha_required": "page_auth",
+    "rate_limit_exceeded": "page_limit",
+    "rate_limited": "page_limit",
+    "too_many_requests": "page_limit",
+}
+FAILURE_FIELDS = ("message", "error_type", "error_code", "error")
+REDIRECT_FIELDS = ("redirect", "redirect_url")
+CONTENT_FIELDS = frozenset({"caption", "text", "body", "biography", "description"})
+RESOURCE_FLAGS = ("is_private", "text_post_app_is_private", "is_deleted", "is_unavailable")
+
+
+def failed(status):
+    return isinstance(status, str) and status.strip().lower() in ("error", "fail", "failed")
+
+
+def error_signal(scripts):
+    """Only classify exact codes in a failed root or one of its direct responses."""
+    signals = set()
+    for script in scripts:
+        for item in script if isinstance(script, list) else (script,):
+            if not isinstance(item, dict):
+                continue
+            if failed(item.get("status")) and (
+                len(item) == 1 or any(k in item for k in (*FAILURE_FIELDS, "errors"))
+            ):
+                found = set()
+                for key in FAILURE_FIELDS:
+                    name = item.get(key)
+                    if isinstance(name, str) and (
+                        reason := ERROR_SIGNALS.get(name.strip().lower())
+                    ):
+                        found.add(reason)
+                signals.update(found or {"access_ambiguous"})
+            elif item.keys() <= {"status", *REDIRECT_FIELDS} and any(
+                isinstance(item.get(k), str) and gate_route(item[k]) for k in REDIRECT_FIELDS
+            ):
+                # A URL field is not a witnessed redirect. Do not follow it.
+                signals.add("access_ambiguous")
+    if len(signals) > 1:
+        return "access_ambiguous"
+    return next(iter(signals), None)
+
+
+def resource_signal(scripts, owner, codes):
+    """An extra record can refute access but cannot establish an item hold."""
+    stack = [scripts]
+    ambiguous = False
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        stack.extend(
+            v for k, v in item.items() if k not in CONTENT_FIELDS and isinstance(v, (dict, list))
+        )
+        account = item.get("username")
+        same_account = (
+            isinstance(account, str) and account.strip().lower().removeprefix("@") == owner
+        )
+        key = item.get("code")
+        same_post = isinstance(key, str) and key in codes
+        if not (same_account or same_post):
+            continue
+        evidence = [item]
+        if same_post and isinstance(item.get("text_post_app_info"), dict):
+            evidence.append(item["text_post_app_info"])
+        for record in evidence:
+            for flag in RESOURCE_FLAGS:
+                value = record.get(flag)
+                if value is None or value is False:
+                    continue
+                if value is True and flag in ("is_private", "text_post_app_is_private"):
+                    return "private_flag"
+                ambiguous = True
+    return "access_ambiguous" if ambiguous else None

@@ -7,7 +7,16 @@ import sys
 import time
 from dataclasses import dataclass
 
-from .access_evidence import LOGIN_TITLES, gate_route, page_signal
+from .access_evidence import (
+    FAILURE_FIELDS,
+    LOGIN_TITLES,
+    REDIRECT_FIELDS,
+    error_signal,
+    failed,
+    gate_route,
+    page_signal,
+    resource_signal,
+)
 from .detail_header import standalone
 from .item_evidence import exact_page, notice, outside_caption, single_resource
 from .metric_evidence import (
@@ -155,6 +164,10 @@ def script_record(pairs):
                 # A local count dispute cannot overwrite a verified identity.
                 # integer() rejects this sentinel. It never leaves the worker.
                 value = object()
+            elif key in ("status", "errors", *FAILURE_FIELDS, *REDIRECT_FIELDS) and any(
+                k == "status" and failed(v) for k, v in pairs
+            ):
+                raise Unverified("conflicting_data")
             elif key in IDENTITY_KEYS or any(
                 IDENTITY_KEYS.intersection(obj) for obj in objects([record[key], value])
             ):
@@ -530,6 +543,10 @@ def parse(source, owner, code, expected, now, *, http=200):
         raise Unverified("html_invalid")
     doc = Page(source, track_links=code is not None)
     link = url(owner, code)
+    if denial := error_signal(doc.scripts):
+        if denial == "access_ambiguous":
+            raise Unverified(denial)
+        raise Limited(denial)
     text = " ".join(" ".join(doc.text + doc.labels).split())
     login_title = any(h.strip().casefold() in LOGIN_TITLES for h in doc.headings)
     signal = page_signal(link, text)
@@ -575,6 +592,11 @@ def parse(source, owner, code, expected, now, *, http=200):
             raise Unverified("access_ambiguous")
     else:
         result = detail(doc, owner, code, expected, now, source=source)
+    codes = {code} if code else {p["code"] for p in result.get("posts", ())}
+    if denial := resource_signal(doc.scripts, owner, codes):
+        if denial == "access_ambiguous":
+            raise Unverified(denial)
+        raise Limited(denial)
     if caption:
         result["captionSignal"] = True
     return result
