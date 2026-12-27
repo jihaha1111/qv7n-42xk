@@ -16,11 +16,11 @@ from .metric_evidence import (
     DESCRIPTIONS,
     consistent,
     primary_record,
-    sponsored,
     supported,
 )
 from .model import CODE, ORIGIN, handle, integer, target, url
-from .parse import Document, dict_or, display_values, metrics, objects, relation, values
+from .parse import Document, dict_or, display_values, metrics, objects, relation
+from .post_fields import readings, sponsored
 from .view_structure import classify
 
 MAX_ITEMS = 40
@@ -238,11 +238,22 @@ def verify_root(post, owner, now):
     author = post["user"]
     if author["username"].lower() != owner:
         raise Unverified("author_mismatch")
-    if author.get("is_private") or author.get("text_post_app_is_private"):
-        raise Limited("private_flag")
-    if any(obj.get(key) for obj in (author, post) for key in ("is_deleted", "is_unavailable")):
-        raise Unverified("access_ambiguous")
     info = dict_or(post.get("text_post_app_info"))
+    if any(
+        obj.get(key)
+        for obj in (author, post, info)
+        for key in ("is_private", "text_post_app_is_private")
+    ):
+        raise Limited("private_flag")
+    if any(
+        obj.get(key) for obj in (author, post, info) for key in ("is_deleted", "is_unavailable")
+    ):
+        raise Unverified("access_ambiguous")
+    if any(
+        obj.get("is_reply") is not None and type(obj["is_reply"]) is not bool
+        for obj in (post, info)
+    ):
+        raise Unverified("relation_unknown")
     if any(
         obj.get("reply_to_post_id") is not None
         or obj.get("reply_to_author")
@@ -291,7 +302,11 @@ def only_replies(doc, owner, groups, now):
             p = dict_or(dict_or(item).get("post"))
             author = dict_or(p.get("user"))
             info = dict_or(p.get("text_post_app_info"))
-            if author.get("is_private") or author.get("text_post_app_is_private"):
+            if any(
+                obj.get(k)
+                for obj in (author, p, info)
+                for k in ("is_private", "text_post_app_is_private")
+            ):
                 raise Limited("private_flag")
             ts = p.get("taken_at")
             parent = info.get("reply_to_post_id")
@@ -302,7 +317,7 @@ def only_replies(doc, owner, groups, now):
                 or type(ts) is not int
                 or not 0 < ts * 1000 <= now
                 or sponsored(p)
-                or p.get("is_reply") is False
+                or (p.get("is_reply") is not None and p["is_reply"] is not True)
                 or info.get("is_reply") is not True
                 or type(parent) not in (int, str)
                 or not str(parent).isascii()
@@ -319,19 +334,10 @@ def only_replies(doc, owner, groups, now):
     return True
 
 
-def reactions(posts):
-    """Omit only a disputed reaction; never let it replace a verified view count."""
-    readings = {}
-    for post in posts:
-        for obj in (post, dict_or(post.get("text_post_app_info"))):
-            for key, value in values(obj).items():
-                if key in ("likes", "replies", "reposts", "quotes"):
-                    readings.setdefault(key, set()).add(value)
-    return {k: next(iter(v)) for k, v in readings.items() if len(v) == 1}
-
-
 def roots(doc, owner, now):
     rows = {}
+    copies = {}
+    reply_codes = set()
     groups = list(thread_groups(doc.scripts))
     tails = {
         key
@@ -351,13 +357,10 @@ def roots(doc, owner, now):
             or sponsored(post)
             or post.get("reposted_post") is not None
             or info.get("reposted_post") is not None
-            or relation(post, owner, set())
-            in (
-                "self_reply",
-                "reply",
-                "reply_unknown",
-            )
         ):
+            continue
+        if relation(post, owner, set()) in ("self_reply", "reply", "reply_unknown"):
+            reply_codes.add(post.get("code"))
             continue
         at = verify_root(post, owner, now)
         code = post["code"]
@@ -366,19 +369,19 @@ def roots(doc, owner, now):
             body = ""
         if not isinstance(body, str) or len(body.encode("utf-16-le")) > 10000:
             raise Unverified
-        row = dict(code=code, at=at, body=body, **reactions([post]))
-        counts = {
-            v
-            for obj in (post, info)
-            for k in ("public_view_count", "view_count")
-            if (v := integer(obj.get(k))) is not None
-        }
-        if len(counts) == 1:
-            row.update(views=counts.pop(), approx=False)
-        if not body.strip() and not row.keys() & {"views", "likes", "replies", "reposts", "quotes"}:
-            raise Unverified
+        row = dict(code=code, at=at, body=body)
         if rows.setdefault(code, row) != row or len(rows) > 12:
             raise Unverified("conflicting_data")
+        copies.setdefault(code, []).append(post)
+    if rows.keys() & reply_codes:
+        raise Unverified("relation_unknown")
+    for code, row in rows.items():
+        fields, _ = readings(copies[code])
+        if not row["body"].strip() and not fields:
+            raise Unverified
+        row.update(fields)
+        if "views" in fields:
+            row["approx"] = False
     if not rows:
         if only_replies(doc, owner, groups, now):
             return dict(status="missing")
@@ -398,8 +401,11 @@ def detail(doc, owner, code, expected, now, *, source=None):
     at = times.pop()
     primary = primary_record(doc, code, matches)
     result = dict(code=code, at=at)
+    fields, disputed = readings(matches)
     if primary:
-        result.update(reactions(matches))
+        result.update({k: v for k, v in fields.items() if k != "views"})
+    if disputed:
+        return dict(result, status="missing", viewReason="conflicting")
     m = metrics(doc, owner, code, initial=doc)
     if m["status"] == "missing":
         return dict(result, status="missing", viewReason=doc.missing_reason())

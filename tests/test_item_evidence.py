@@ -201,6 +201,9 @@ def test_confirmed_public_caption_only(job, body):
         lambda p: p.replace("<article>", "<div>").replace("</article>", "</div>"),
         lambda p: p.replace('"is_private": false', '"is_private": true'),
         lambda p: p.replace('"is_reply": false', '"is_reply": true'),
+        lambda p: p.replace('"is_reply": false', '"is_reply": false, "is_promoted": true'),
+        lambda p: p.replace('"is_reply": false', '"is_reply": false, "is_unavailable": true'),
+        lambda p: p.replace('"is_reply": false', '"is_reply": false, "is_private": true'),
         lambda p: p.replace("og:url", "og:title"),
         lambda p: p + "<p>Too many requests</p>",
         lambda p: p + "<span aria-label='CAPTCHA'></span>",
@@ -216,6 +219,16 @@ def test_body_must_never_hide_other_signals(job, change):
     assert len(calls) == 1
     assert rows[0]["status"] in ("limited", "uncertain") and "captionSignal" not in rows[0]
     assert "views" not in rows[0] and "posts" not in rows[0]
+
+
+@pytest.mark.parametrize("reason", list(TEXT))
+@pytest.mark.parametrize("flag", ["is_unavailable", "is_deleted", "is_private", "is_ad"])
+def test_secondary_status_disagrees_with_notice(reason, flag):
+    page = blocked(reason).replace('"is_reply": false', f'"is_reply": false, "{flag}": true')
+    assert page != blocked(reason)
+    calls, (row,) = run([V, P], [page])
+    assert calls == [KEY]
+    assert row["status"] in ("limited", "uncertain") and "itemReason" not in row
 
 
 @pytest.mark.parametrize(

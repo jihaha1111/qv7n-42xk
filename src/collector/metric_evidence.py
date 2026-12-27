@@ -7,18 +7,11 @@ from datetime import datetime
 from .detail_header import caption, clean, inside, link_key, standalone, unsafe
 from .item_evidence import exact_page
 from .parse import dict_or, display_values, objects
+from .post_fields import sponsored
 from .view_structure import Layout, script_position
 from .visibility import hidden_evidence
 
 DESCRIPTIONS = ("description", "og:description", "twitter:description", "og:title")
-
-
-def sponsored(post):
-    return any(
-        p.get(key)
-        for p in (post, dict_or(post.get("text_post_app_info")))
-        for key in ("is_ad", "is_sponsored", "is_promoted")
-    )
 
 
 def primary_record(doc, code, matches):

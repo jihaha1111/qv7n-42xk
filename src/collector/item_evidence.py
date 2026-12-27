@@ -11,6 +11,7 @@ from datetime import datetime
 from .detail_header import clean, inside, link_key, unsafe
 from .model import target
 from .parse import dict_or, objects, owner_of, relation
+from .post_fields import sponsored
 from .view_structure import Layout
 from .visibility import hidden_evidence
 
@@ -145,12 +146,19 @@ def single_resource(source, doc, owner, code, expected_at):
             info = dict_or(obj.get("text_post_app_info"))
             if (
                 obj.get("caption")
+                or sponsored(obj)
+                or _blocked(info)
+                or any(
+                    part.get(k)
+                    for part in (obj, info)
+                    for k in ("is_private", "text_post_app_is_private")
+                )
                 or any(
                     part.get(k) is not None
                     for part in (obj, info)
                     for k in ("public_view_count", "view_count")
                 )
-                or info.get("reposted_post") is not None
+                or any(part.get("reposted_post") is not None for part in (obj, info))
                 or relation(obj, owner, set()) in ("reply", "reply_unknown", "self_reply")
             ):
                 return "unknown"
@@ -252,8 +260,9 @@ def outside_caption(source, doc, owner, code, expected_at, signal):
         or author.get("text_post_app_is_private")
         or _blocked(post)
         or _blocked(author)
-        or post.get("is_ad")
-        or post.get("is_sponsored")
+        or sponsored(post)
+        or _blocked(info)
+        or post.get("reposted_post") is not None
         or info.get("is_reply") is not False
         or info.get("reposted_post") is not None
         or relation(post, owner, set()) != "original"
