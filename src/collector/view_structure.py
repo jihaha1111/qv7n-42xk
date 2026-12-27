@@ -308,7 +308,7 @@ def bound(layout, expected, at, start, end):
     )
 
 
-def classify(source, doc, expected, at):
+def classify(source, doc, expected, at, candidate):
     """Return a diagnostic or a separately corroborated detail header value."""
     try:
         text = " ".join(doc.text)
@@ -350,7 +350,7 @@ def classify(source, doc, expected, at):
         order = location(layout, expected, start)
         if area == "heading" and form == "single" and position != "nested":
             value = resolve(layout, doc, expected, at, start, end)
-            if value is not None:
+            if value is not None and value == candidate:
                 return None, value, None
         shape = f"{area}_{order}_{position}_{form}"
         if area == "heading" and order == "first" and position == "root" and not doc.bad_links:

@@ -209,7 +209,7 @@ def roots(doc, owner, now):
     return {"status": "ok", "posts": list(rows.values())}
 
 
-def detail(doc, owner, code, expected, now):
+def detail(doc, owner, code, expected, now, *, source=None):
     matches = [p for p in objects(doc.scripts) if p.get("code") == code]
     if not matches or not doc.locations:
         raise Unverified
@@ -234,8 +234,22 @@ def detail(doc, owner, code, expected, now):
         mixed = any(p.get("code") not in (None, code) and "user" in p for p in objects(doc.scripts))
         scope = doc.label_scope((owner, code), (m["views"], m["approx"]), basis)
         if mixed or scope in ("other", "conflict"):
-            # Even an apparent target link cannot override the mixed-page veto.
-            return dict(result, status="missing", viewReason=f"mixed_{basis}_{scope}")
+            row = dict(result, status="missing", viewReason=f"mixed_{basis}_{scope}")
+            if basis == "label" and scope == "unbound" and source is not None:
+                candidate = (m["views"], m["approx"])
+                shape, value, checks = classify(source, doc, (owner, code), at, candidate)
+                if value is not None and value == candidate and expected == at:
+                    return dict(
+                        result,
+                        status="ok",
+                        viewReason="label",
+                        views=m["views"],
+                        approx=m["approx"],
+                    )
+                row["viewStructure"] = shape or "invalid"
+                if checks is not None:
+                    row["viewChecks"] = checks
+            return row
     elif basis not in ("matched_id", "description"):
         raise Unverified
     return dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
@@ -250,16 +264,7 @@ def parse(source, owner, code, expected, now):
         raise Unverified
     if code is None:
         return roots(doc, owner, now)
-    row = detail(doc, owner, code, expected, now)
-    if row.get("viewReason") == "mixed_label_unbound":
-        shape, value, checks = classify(source, doc, (owner, code), row["at"])
-        if value is not None and expected == row["at"]:
-            row.update(status="ok", viewReason="label", views=value[0], approx=value[1])
-        else:
-            row["viewStructure"] = shape or "invalid"
-            if checks is not None:
-                row["viewChecks"] = checks
-    return row
+    return detail(doc, owner, code, expected, now, source=source)
 
 
 def valid_job(job):

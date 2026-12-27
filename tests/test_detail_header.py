@@ -62,6 +62,8 @@ def evaluate(page=PAGE, posts=None, job=JOB):
         (PAGE.replace(TITLE, '<div role="heading"><span>Thread</span></div>'), 123, False),
         (PAGE.replace(ARTICLE, ARTICLE.replace("article", "div")), 123, False),
         (PAGE.replace(NAV, ""), 123, False),
+        (PAGE.replace(META, META.split("<meta")[0]), 123, False),
+        (PAGE.replace(META, '<meta property="og:url" content="' + SELF + '">'), 123, False),
         (PAGE.replace(LINK, LINK.replace(SELF, f"/@{NAME}/post/{KEY}")), 123, False),
         (PAGE.replace(BODY, "Synthetic <span>sample</span> text"), 123, False),
     ],
@@ -84,8 +86,6 @@ def test_detail_only_when_independently_confirmed(page, views, approx):
 @pytest.mark.parametrize(
     "change",
     [
-        (META, META.split("<meta")[0]),
-        (META, '<meta property="og:url" content="' + SELF + '">'),
         (NAV, '<a href="' + OTHER + '"></a>'),
         (NAV, '<a href="' + SELF + '"></a>'),
         (NAV, TAIL),
@@ -225,7 +225,11 @@ def test_before_is_not_an_admission_rule():
         assert row["viewStructure"] == expected and row["status"] == "missing"
 
 
-SINGLE = PAGE.replace(META, META.split("<meta")[0]).replace(NAV, "")
+# One location now suffices. A separate conflicting marker keeps the
+# diagnostics fixture unresolved without changing its metadata or date.
+SINGLE = (
+    PAGE.replace(META, META.split("<meta")[0]).replace(NAV, "").replace(LINK, "Sponsored" + LINK)
+)
 ALLOWED = [
     {"layout_ok", "layout_bad"},
     {"meta_both", "meta_single", "meta_other"},
@@ -361,3 +365,77 @@ def test_no_partial_checks(page):
         assert row["viewChecks"][0] == "layout_bad"
     else:
         assert "viewChecks" not in row
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        PAGE.replace(META, META + META),
+        PAGE.replace("<main>", "").replace("</main>", ""),
+        PAGE + "<main></main>",
+        PAGE.replace("<main>", "<main><nav>Navigation</nav>"),
+        PAGE.replace(NAV, '<ul role="menu"><li>Settings</li></ul>'),
+        PAGE.replace(
+            HEAD,
+            HEAD.replace(
+                TITLE, '<button aria-label="Back"><svg><path></path></svg></button>' + TITLE
+            ),
+        ),
+        PAGE.replace("<main>" + HEAD, "<header>" + HEAD + "</header><main>"),
+        PAGE.replace(LINK, LINK + f'<a href="{SELF}"></a>'),
+        PAGE.replace(TEXT, TEXT + f'<a href="{SELF}">More</a>'),
+        PAGE.replace(LINK, f'<time datetime="{WHEN}">today</time>'),
+        PAGE.replace(LINK, f'<a href="{SELF}"></a>'),
+        PAGE.replace("<main>", "<div>")
+        .replace("</main>", "</div>")
+        .replace(META, META.split("<meta")[0])
+        .replace(LINK, f'<time datetime="{WHEN}">today</time>'),
+    ],
+)
+def test_layout_independent_evidence(page):
+    row = evaluate(page)
+    assert row["status"] == "ok" and row["viewReason"] == "label"
+    assert row["views"] == 123 and row["approx"] is False
+    assert "viewChecks" not in row and "viewStructure" not in row
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        PAGE.replace(LINK, f'<a href="{SELF}">wrong time</a>'),
+        PAGE.replace(LINK, f'<time datetime="{WHEN}">today</time>').replace(AUTHOR, ""),
+        PAGE.replace(LINK, f'<time datetime="{WHEN}">today</time>').replace(TEXT, ""),
+        PAGE.replace(ARTICLE, TAIL + ARTICLE).replace(
+            LINK, f'<time datetime="{WHEN}">today</time>'
+        ),
+        PAGE.replace(LINK, ""),
+        PAGE.replace(LINK, LINK + f'<a href="{OTHER}"></a>'),
+        PAGE.replace(LINK, LINK + f'<a href="{SELF}" hidden></a>'),
+        PAGE.replace(ARTICLE, "<main>" + ARTICLE + "</main>"),
+        PAGE.replace(HEAD, '<div role="menu">' + HEAD + "</div>"),
+        PAGE.replace(NAV, '<ul role="menu"><li>' + TAIL + "</li></ul>"),
+        PAGE.replace(NAV, '<ul role="menu"><li><a href="' + OTHER + '"></a></li></ul>'),
+        PAGE.replace(NAV, '<nav><li role="article">Post</li></nav>'),
+        PAGE.replace(HEAD, HEAD.replace(VALUE, "<button>" + VALUE + "</button>")),
+        PAGE.replace(TITLE, TITLE + "<span>456 views</span>"),
+        PAGE.replace(META, META + '<meta property="og:url" content="' + OTHER + '">'),
+    ],
+)
+def test_layout_variants_do_not_override_conflicts(page):
+    row = evaluate(page)
+    assert row["status"] in {"missing", "uncertain"} and "views" not in row
+
+
+def test_caption_and_parser_disagreement_are_not_promoted(monkeypatch):
+    original = worker.metrics
+
+    def different(*args, **kwargs):
+        return dict(original(*args, **kwargs), views=234)
+
+    monkeypatch.setattr(worker, "metrics", different)
+    assert evaluate()["status"] == "missing"
+    assert evaluate(posts=[dict(POST, caption={"text": "123 views"}), REPLY])["status"] == "missing"
+
+
+def test_no_identity_location_still_halts():
+    assert evaluate(PAGE.replace(META, ""))["status"] == "uncertain"

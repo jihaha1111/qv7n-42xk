@@ -80,7 +80,7 @@ def caption(doc, code):
             continue
         info = dict_or(post.get("text_post_app_info"))
         if (
-            (info.get("is_reply") is not False and post.get("is_reply") is not False)
+            info.get("is_reply") is not False
             or post.get("is_ad")
             or post.get("is_sponsored")
             or info.get("is_sponsored")
@@ -98,8 +98,8 @@ def caption(doc, code):
 
 
 def header(layout, start, end):
-    # The lowest common ancestor must contain ONLY the page heading and
-    # a separate metric. Siblings in a feed or adjacent text do not suffice.
+    # Require one independent title and a sibling metric. Non-text controls
+    # cannot own the metric or supply any of the corroborating evidence.
     word, count = layout.parents[start - 1], layout.parents[start]
     group = common(word, count)
     if (
@@ -129,6 +129,11 @@ def header(layout, start, end):
     for n in layout.elements:
         if not inside(n, group):
             continue
+        if n.start == n.end and n.tag in {"button", "svg", "path", "g", "use", "circle", "br"}:
+            if not n.card() and not any(
+                k in n.attrs for k in ("href", "data-ad", "data-sponsored")
+            ):
+                continue
         if (
             unsafe(n)
             or n.card()
@@ -148,30 +153,85 @@ def link_key(node):
 
 
 def primary(layout, expected, at, end):
-    links = []
-    for node in layout.elements:
-        if node.tag != "a":
-            continue
-        key = link_key(node)
-        if key and key[1]:
-            links.append((node, key))
-    if not links or links[0][1] != expected or sum(k == expected for _, k in links) != 1:
-        return None
-    link = links[0][0]
-    if link.start < end or any(unsafe(n) for n in link.lineage()):
-        return None
+    # Once the response and every matching record have been validated, use
+    # dated links as corroboration, not as a page-wide uniqueness requirement.
     stamps = [n for n in layout.elements if n.tag == "time"]
-    if (
-        not stamps
-        or not inside(stamps[0], link)
-        or any(unsafe(n) for n in stamps[0].lineage())
-        or (stamps[0].start, stamps[0].end) != (link.start, link.end)
+    if not stamps:
+        # No rendered timestamp. The request and every structured record
+        # still agree on publication time. Require a matching local permalink.
+        for node in layout.elements:
+            if node.tag == "a" and link_key(node) == expected:
+                if (
+                    node.start < end
+                    or node.end != node.start
+                    or any(unsafe(n) for n in node.lineage())
+                ):
+                    return None
+                return node, node
+        return None
+    stamp = stamps[0]
+    if stamp.start < end or any(unsafe(n) for n in stamp.lineage()):
+        return None
+    try:
+        when = datetime.fromisoformat(stamp.attrs.get("datetime") or "")
+        if not when.tzinfo or when.timestamp() * 1000 != at:
+            return None
+    except (ValueError, OverflowError, OSError):
+        return None
+    link = next((n for n in stamp.lineage() if n.tag == "a"), stamp)
+    if link is not stamp and (
+        link_key(link) != expected or (link.start, link.end) != (stamp.start, stamp.end)
     ):
         return None
-    stamp = datetime.fromisoformat(stamps[0].attrs.get("datetime") or "")
-    if not stamp.tzinfo or stamp.timestamp() * 1000 != at:
-        return None
-    return link, stamps[0]
+    return link, stamp
+
+
+def main_of(node):
+    return next(
+        (n for n in node.lineage() if n.tag == "main" or n.attrs.get("role") == "main"), None
+    )
+
+
+def navigation(node):
+    return any(
+        n.tag == "nav" or n.attrs.get("role") in {"navigation", "menu", "menubar", "tablist"}
+        for n in node.lineage()
+    )
+
+
+def same_page(layout, group, article, expected):
+    # A generic shell can have no main, or include an unrelated navigation
+    # main. Never combine two separate content regions.
+    group_main, post_main = main_of(group), main_of(article)
+    if group_main is not post_main:
+        # A dedicated page header can sit just outside the content landmark.
+        if group_main or post_main is None or post_main.start != group.end:
+            return False
+        if not any(n.tag == "header" for n in group.lineage()):
+            return False
+    scope = group_main or common(group, article)
+    if any(unsafe(n) or n.card() for n in scope.lineage()):
+        return False
+    for n in layout.parents[scope.start : group.start]:
+        if not navigation(n) and not any(x.tag in {"head", "title"} for x in n.lineage()):
+            return False
+    for n in layout.elements:
+        if n.card() and n is not article and n.end <= article.start and not harmless(n):
+            return False
+        if n.tag != "a":
+            continue
+        key = link_key(n)
+        if not key or not key[1]:
+            continue
+        if n.start < group.end or (n.start <= article.start and not inside(n, article)):
+            return False
+        if key == expected:
+            # A second copy of the post in another card is ambiguous.
+            if not inside(n, article) or any(unsafe(x) for x in n.lineage()):
+                return False
+        elif inside(n, article) or n.start < article.end:
+            return False
+    return True
 
 
 def body_nodes(layout, text):
@@ -188,7 +248,7 @@ def body_nodes(layout, text):
             yield n
 
 
-def body_verified(layout, expected, identity, main, group, text):
+def body_verified(layout, expected, identity, group, text):
     link, stamp = identity
     owners = []
     bodies = list(body_nodes(layout, text))
@@ -227,19 +287,17 @@ def body_verified(layout, expected, identity, main, group, text):
     elif article.tag != "article" and article.attrs.get("role") != "article":
         return False
     if (
-        article is main
-        or not inside(article, main)
-        or article.start != group.end
+        article.start != group.end
         or owner.start != article.start
         or not inside(owner, article)
         or not inside(body, article)
     ):
         return False
-    if any(n.card() for n in article.parent.lineage()):
+    if any(n.card() for n in article.parent.lineage()) or not same_page(
+        layout, group, article, expected
+    ):
         return False
     for n in layout.elements:
-        if n.card() and n is not article and n.end <= article.start and not harmless(n):
-            return False
         if not inside(n, article) or n is article:
             continue
         if inside(n, body) and unsafe(n):
@@ -250,35 +308,31 @@ def body_verified(layout, expected, identity, main, group, text):
             return False
         if n.tag == "a" and n is not link:
             key = link_key(n)
-            if key and key != (expected[0], None):
+            if key and key not in (expected, (expected[0], None)):
                 return False
     return True
 
 
 def harmless(node):
-    # Empty navigation slots are not a timeline. A real permalink still vetoes
-    # acceptance in primary(), even if its anchor contains no visible text.
+    # Empty navigation slots are not a timeline. A prior post link still
+    # vetoes acceptance in same_page(), even without visible text.
     if node.empty_shell and node.start == node.end and not unsafe(node):
         return True
-    return (node.tag == "li" or node.attrs.get("role") == "listitem") and any(
-        n.tag == "nav" or n.attrs.get("role") == "navigation" for n in node.lineage()
+    return (
+        (node.tag == "li" or node.attrs.get("role") == "listitem")
+        and node.attrs.get("role") not in {"article", "feed"}
+        and navigation(node)
     )
 
 
 def resolve(layout, doc, expected, at, start, end):
     if layout.ambiguous or doc.bad_links or doc.active_link is not None:
         return None
-    if not doc.meta.get("canonical") or not doc.meta.get("og:url"):
-        return None
-    if any(target(doc.meta[k]) != expected for k in ("canonical", "og:url")):
-        return None
-    if len(doc.locations) != 2:
-        return None
-    mains = [n for n in layout.elements if n.tag == "main" or n.attrs.get("role") == "main"]
-    if len(mains) != 1 or any(unsafe(n) or n.card() for n in mains[0].lineage()):
+    # All locations, not only the last value retained per metadata key.
+    if not doc.locations or any(target(href) != expected for href in doc.locations):
         return None
     group = header(layout, start, end)
-    if not group or not inside(group, mains[0]) or group.start != mains[0].start:
+    if not group:
         return None
     value = layout.words[start]
     if not any(p.fullmatch(value) for p in PATTERNS):
@@ -288,10 +342,6 @@ def resolve(layout, doc, expected, at, start, end):
         return None
     text = caption(doc, expected[1])
     identity = primary(layout, expected, at, end)
-    if (
-        not text
-        or not identity
-        or not body_verified(layout, expected, identity, mains[0], group, text)
-    ):
+    if not text or not identity or not body_verified(layout, expected, identity, group, text):
         return None
     return counts.pop()
