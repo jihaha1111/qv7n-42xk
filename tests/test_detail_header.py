@@ -87,7 +87,6 @@ def test_detail_only_when_independently_confirmed(page, views, approx):
     "change",
     [
         (NAV, '<a href="' + OTHER + '"></a>'),
-        (NAV, '<a href="' + SELF + '"></a>'),
         (NAV, TAIL),
         (NAV, "<article></article>"),
         (NAV, "<aside>" + HEAD + "</aside>"),
@@ -439,3 +438,139 @@ def test_caption_and_parser_disagreement_are_not_promoted(monkeypatch):
 
 def test_no_identity_location_still_halts():
     assert evaluate(PAGE.replace(META, ""))["status"] == "uncertain"
+
+
+def repeated_page(mode, href=SELF):
+    def wrap(contents):
+        return f'<a href="{href}">{contents}</a>'
+
+    icon = '<button aria-label="Back"><svg><path></path></svg></button>'
+    heads = {
+        "title": wrap(TITLE) + VALUE,
+        "both": wrap(TITLE + VALUE),
+        "blank": wrap("") + TITLE + VALUE,
+        "icon": wrap(TITLE) + icon + "<div>" + VALUE + "</div>",
+        "nested": "<div>" + wrap(TITLE) + "</div><div>" + VALUE + "</div>",
+    }
+    # Neutral UI words may separate author, date and body.
+    content = AUTHOR + "<span>·</span>" + LINK + "<span>Language</span>" + TEXT
+    return META + "<div>" + heads[mode] + "</div><article>" + content + "</article>" + TAIL
+
+
+@pytest.mark.parametrize("mode", ["title", "both", "blank", "icon", "nested"])
+@pytest.mark.parametrize(
+    "metric,count,approx",
+    [("123 views", 123, False), ("0 views", 0, False), ("조회수 1.2만", 12000, True)],
+)
+def test_repeated_self_reference(mode, metric, count, approx):
+    page = repeated_page(mode).replace("123 views", metric)
+    row = evaluate(page)
+    assert row["status"] == "ok" and row["viewReason"] == "label"
+    assert row["views"] == count and row["approx"] is approx
+    assert "viewChecks" not in row and "viewStructure" not in row
+
+
+def test_same_identity_in_blank_control():
+    assert evaluate(PAGE.replace(NAV, f'<a href="{SELF}"></a>'))["status"] == "ok"
+
+
+@pytest.mark.parametrize("mode", ["title", "both", "blank", "icon", "nested"])
+@pytest.mark.parametrize(
+    "href", [OTHER, url("other", KEY), "https://example.invalid/@example/post/SamplePost"]
+)
+def test_non_target_heading_link_rejected(mode, href):
+    row = evaluate(repeated_page(mode, href))
+    assert row["status"] == "missing" and "views" not in row
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        (TITLE, TITLE + TITLE),
+        (TITLE, "<h1>Profile</h1>"),
+        (TITLE, "<span>Thread</span>"),
+        (TITLE, "<div hidden>" + TITLE + "</div>"),
+        (TITLE, '<div class="sponsored">' + TITLE + "</div>"),
+        (TITLE, '<div role="article">' + TITLE + "</div>"),
+        (VALUE, "<p>" + VALUE + "</p>"),
+        (VALUE, '<span aria-hidden="true">' + VALUE + "</span>"),
+        (VALUE, '<div style="display:none">' + VALUE + "</div>"),
+        (VALUE, '<div data-ad="yes">' + VALUE + "</div>"),
+        (VALUE, "<article>" + VALUE + "</article>"),
+        (VALUE, "<aside>" + VALUE + "</aside>"),
+        (VALUE, "<span>sample 123 views</span>"),
+        (VALUE, "<div>123 views<span>more</span></div>"),
+        (VALUE, "<span>123</span><span>views</span>"),
+        (VALUE, VALUE + VALUE),
+        (VALUE, VALUE + "<span>234 views</span>"),
+        (VALUE, VALUE + '<span aria-label="234 views"></span>'),
+        (VALUE, '<a href="' + OTHER + '">' + VALUE + "</a>"),
+        (VALUE, "<style>span{display:none}</style>" + VALUE),
+        (META, META + TAIL),
+        (META, META + f'<a href="{OTHER}"></a>'),
+        (META, META + f'<a href="{SELF}">different card</a>'),
+        (META, META.split("<meta")[0]),
+        (AUTHOR, AUTHOR.replace(NAME, "other")),
+        (AUTHOR, ""),
+        (LINK, LINK.replace(SELF, OTHER)),
+        (LINK, LINK.replace(WHEN, "2001-01-01T00:00:00Z")),
+        (LINK, LINK + LINK),
+        (LINK, LINK + '<a href="' + OTHER + '">other</a>'),
+        (LINK, LINK + "Sponsored"),
+        (LINK, LINK + '<time datetime="2001-01-01T00:00:00Z"></time>'),
+        (TEXT, TEXT + TEXT),
+        (TEXT, TEXT.replace(BODY, "other")),
+        (TEXT, "</article><article>" + TEXT),
+        (TEXT, "<div hidden>" + TEXT + "</div>"),
+        (TAIL, "<article>" + LINK + "</article>"),
+        (TAIL, TAIL + "<span>123 views</span>"),
+    ],
+)
+def test_repeated_heading_veto(before, after):
+    page = repeated_page("title")
+    assert before in page
+    row = evaluate(page.replace(before, after, 1))
+    assert row["status"] == "missing" and "views" not in row and "approx" not in row
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [POST, dict(REPLY, caption={"text": "123 views"})],
+        [POST, dict(REPLY, caption=POST["caption"])],
+        [dict(POST, is_sponsored=True), REPLY],
+        [dict(REPLY, quoted_post=POST)],
+        [dict(POST, text_post_app_info={"reply_to_post_id": None}), REPLY],
+        [POST, dict(POST, taken_at=TS - 1), REPLY],
+        [POST, dict(POST, user={"username": "other"}), REPLY],
+    ],
+)
+def test_repeated_structured_conflict(data):
+    row = evaluate(repeated_page("both"), data)
+    assert row["status"] in {"missing", "uncertain"} and "views" not in row
+
+
+def test_repeated_parser_agreement(monkeypatch):
+    original = worker.metrics
+
+    def altered(*args, **kwargs):
+        return dict(original(*args, **kwargs), approx=True)
+
+    monkeypatch.setattr(worker, "metrics", altered)
+    assert evaluate(repeated_page("both"))["status"] == "missing"
+
+
+def test_decorations_and_unmarked_containers_do_not_supply_identity():
+    page = (
+        repeated_page("nested").replace("article", "div").replace("<time", "<span>·</span><time", 1)
+    )
+    row = evaluate(page)
+    assert row["status"] == "ok" and row["views"] == 123
+    for conflict in [
+        page.replace(WHEN, "not-a-timestamp"),
+        page.replace(WHEN, "2000-01-01T00:00:00Z"),
+        page.replace(f'{SELF}"><span>·', f'{OTHER}"><span>·'),
+        page.replace(TEXT, '<div class="ad">' + TEXT + "</div>"),
+        page.replace(TEXT, "<blockquote>" + TEXT + "</blockquote>"),
+    ]:
+        assert evaluate(conflict)["status"] == "missing"

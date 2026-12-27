@@ -10,6 +10,7 @@ from html.parser import HTMLParser
 from .detail_header import harmless, resolve, unsafe
 from .model import ORIGIN, target
 from .parse import PATTERNS, dict_or, display_values
+from .repeated_target import corroborated
 from .view_checks import checks
 
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
@@ -356,6 +357,10 @@ def classify(source, doc, expected, at, candidate):
         if area == "heading" and order == "first" and position == "root" and not doc.bad_links:
             if bound(layout, expected, at, start, end):
                 shape = "bound"
-        return shape, None, checks(layout, doc, expected, at, start, end, area, form, position)
+        signals = checks(layout, doc, expected, at, start, end, area, form, position)
+        if area == "heading" and order == "before" and form == "single":
+            if corroborated(layout, doc, expected, at, start, end, candidate, signals):
+                return None, candidate, None
+        return shape, None, signals
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
         return "invalid", None, None
