@@ -128,10 +128,9 @@ def error_signal(scripts):
     return next(iter(signals), None)
 
 
-def resource_signal(scripts, owner, codes):
-    """An extra record can refute access but cannot establish an item hold."""
+def evidence_objects(scripts):
+    """Do not treat user-authored content as a second identity record."""
     stack = [scripts]
-    ambiguous = False
     while stack:
         item = stack.pop()
         if isinstance(item, list):
@@ -142,6 +141,24 @@ def resource_signal(scripts, owner, codes):
         stack.extend(
             v for k, v in item.items() if k not in CONTENT_FIELDS and isinstance(v, (dict, list))
         )
+        yield item
+
+
+def numeric_reference(value):
+    if type(value) not in (int, str):
+        return None
+    text = str(value)
+    if 1 <= len(text) <= 32 and text.isascii() and text.isdecimal():
+        return text.lstrip("0") or None
+    return None
+
+
+def resource_signal(scripts, owner, codes):
+    """An extra record can refute access but cannot establish an item hold."""
+    ambiguous = False
+    conflict = None
+    references = {}
+    for item in evidence_objects(scripts):
         account = item.get("username")
         same_account = (
             isinstance(account, str) and account.strip().lower().removeprefix("@") == owner
@@ -150,6 +167,12 @@ def resource_signal(scripts, owner, codes):
         same_post = isinstance(key, str) and key in codes
         if not (same_account or same_post):
             continue
+        # Compare only the same numeric field at the same level in this
+        # response. Do not persist identifiers or join different namespaces.
+        if same_account != same_post and (ref := numeric_reference(item.get("pk"))):
+            group = ("author", owner) if same_account else ("post", key)
+            if references.setdefault(group, ref) != ref:
+                conflict = "author_mismatch" if same_account else "conflicting_data"
         evidence = [item]
         if same_post and isinstance(item.get("text_post_app_info"), dict):
             evidence.append(item["text_post_app_info"])
@@ -161,4 +184,4 @@ def resource_signal(scripts, owner, codes):
                 if value is True and flag in ("is_private", "text_post_app_is_private"):
                     return "private_flag"
                 ambiguous = True
-    return "access_ambiguous" if ambiguous else None
+    return "access_ambiguous" if ambiguous else conflict

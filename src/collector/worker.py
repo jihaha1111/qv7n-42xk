@@ -12,8 +12,10 @@ from .access_evidence import (
     LOGIN_TITLES,
     REDIRECT_FIELDS,
     error_signal,
+    evidence_objects,
     failed,
     gate_route,
+    numeric_reference,
     page_signal,
     resource_signal,
 )
@@ -29,7 +31,7 @@ from .metric_evidence import (
     verified_header,
 )
 from .model import CODE, ORIGIN, handle, integer, target, url
-from .parse import Document, dict_or, display_values, metrics, objects, relation
+from .parse import Document, dict_or, display_values, metrics, objects, owner_of, relation
 from .post_fields import COUNT_KEYS, readings, sponsored
 from .view_structure import classify
 
@@ -162,6 +164,12 @@ def script_record(pairs):
     record = {}
     for key, value in pairs:
         if key in record:
+            if (
+                key == "pk"
+                and numeric_reference(record[key]) != numeric_reference(value)
+                and any(k in ("username", "code") for k, _ in pairs)
+            ):
+                raise Unverified("conflicting_data")
             if key in COUNT_KEYS:
                 # A local count dispute cannot overwrite a verified identity.
                 # integer() rejects this sentinel. It never leaves the worker.
@@ -425,9 +433,37 @@ def only_replies(doc, owner, groups, now):
     return True
 
 
+def profile_evidence(doc, owner, rows, cards):
+    """Supplementary records may veto a card, never introduce a new post or metric."""
+    evidence = {code: [] for code in rows}
+    for post in evidence_objects(doc.scripts):
+        code = post.get("code")
+        if not isinstance(code, str) or code not in rows or id(post) in cards:
+            continue
+        author = dict_or(post.get("user"))
+        if author.get("username") is not None and owner_of(author) != owner:
+            raise Unverified("author_mismatch")
+        ts = post.get("taken_at")
+        if ts is not None and (type(ts) is not int or ts * 1000 != rows[code]["at"]):
+            raise Unverified("time_mismatch")
+        info = dict_or(post.get("text_post_app_info"))
+        if any(
+            (obj.get("is_reply") is not None and obj["is_reply"] is not False)
+            or obj.get("reply_to_post_id") is not None
+            or obj.get("reply_to_post")
+            or obj.get("reply_to_author")
+            or obj.get("reposted_post") is not None
+            for obj in (post, info)
+        ):
+            raise Unverified("relation_unknown")
+        evidence[code].append(post)
+    return evidence
+
+
 def roots(doc, owner, now):
     rows = {}
     copies = {}
+    cards = set()
     reply_codes = set()
     groups = list(thread_groups(doc.scripts))
     tails = {
@@ -442,6 +478,9 @@ def roots(doc, owner, now):
         if not isinstance(items, list) or not items:
             continue
         post = items[0]["post"]
+        # The first item is already classified here. A separate repost or
+        # sponsored card is not a second measurement of an accepted root.
+        cards.add(id(post))
         info = dict_or(post.get("text_post_app_info"))
         if (
             post.get("code") in tails
@@ -466,8 +505,12 @@ def roots(doc, owner, now):
         copies.setdefault(code, []).append(post)
     if rows.keys() & reply_codes:
         raise Unverified("relation_unknown")
+    extra = profile_evidence(doc, owner, rows, cards) if rows else {}
     for code, row in rows.items():
         fields, _ = readings(copies[code])
+        if extra[code]:
+            common, _ = readings(copies[code] + extra[code])
+            fields = {k: v for k, v in fields.items() if common.get(k) == v}
         if not row["body"].strip() and not fields:
             raise Unverified
         row.update(fields)
@@ -610,9 +653,9 @@ def parse(source, owner, code, expected, now, *, http=200):
         result = detail(doc, owner, code, expected, now, source=source)
     codes = {code} if code else {p["code"] for p in result.get("posts", ())}
     if denial := resource_signal(doc.scripts, owner, codes):
-        if denial == "access_ambiguous":
-            raise Unverified(denial)
-        raise Limited(denial)
+        if denial == "private_flag":
+            raise Limited(denial)
+        raise Unverified(denial)
     if caption:
         result["captionSignal"] = True
     return result

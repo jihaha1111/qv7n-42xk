@@ -20,8 +20,10 @@ V = dict(id="sample", kind="views", user=OWNER, code=KEY, at=STAMP * 1000, slot=
 
 
 def source(job, posts, markup=""):
-    link = url(OWNER, job.get("code"))
-    records = [dict(thread_items=[dict(post=p)]) for p in posts] if job == P else posts
+    link = url(job["user"], job.get("code"))
+    records = (
+        [dict(thread_items=[dict(post=p)]) for p in posts] if job["kind"] == "profile" else posts
+    )
     return (
         f'<link rel="canonical" href="{link}"><meta property="og:url" content="{link}">'
         + markup
@@ -131,3 +133,128 @@ def test_only_conflicting_field_is_removed_across_jobs():
     assert first["status"] == "missing" and second["status"] == "ok"
     assert "views" not in first and "views" not in second["posts"][0]
     assert first["likes"] == second["posts"][0]["likes"] == 12
+
+
+def independent(job, original, extra, *, before=False):
+    markup = source(job, [original])
+    data = json.dumps(extra) if not isinstance(extra, str) else extra
+    script = f'<script type="application/json">{data}</script>'
+    text = script + markup if before else markup + script
+    another = dict(P, id="after", user="another")
+    request = dict(v=1, jobs=[job, another])
+    hits = []
+
+    def get(link):
+        hits.append(link)
+        if len(hits) == 1:
+            return text
+        return source(another, [dict(ROOT, code="Fresh", user=dict(username="another"))])
+
+    rows = worker.run(request, reader=get, clock=lambda: STAMP + 6 * 3600)["results"]
+    assert len(hits) == len(rows)
+    assert "pk" not in json.dumps(rows)
+    return rows
+
+
+WITH_REFS = dict(ROOT, pk="456", user=dict(ROOT["user"], pk=123), public_view_count=0, like_count=7)
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize(
+    "edit,detail",
+    [
+        (dict(user=dict(username="someone")), "author_mismatch"),
+        (dict(user=dict(username=OWNER, pk=124)), "author_mismatch"),
+        (dict(taken_at=STAMP + 1), "time_mismatch"),
+        (dict(pk=457), "conflicting_data"),
+        (dict(is_reply=True), "relation_unknown"),
+        (dict(text_post_app_info=dict(reply_to_post_id=333)), "relation_unknown"),
+        (dict(text_post_app_info=dict(reply_to_author=dict(username=OWNER))), "relation_unknown"),
+        (dict(reposted_post=dict(code="other")), "relation_unknown"),
+    ],
+)
+def test_card_and_standalone_record_must_identify_same_original(job, before, edit, detail):
+    (r,) = independent(job, WITH_REFS, WITH_REFS | edit, before=before)
+    assert r["status"] == "uncertain" and r["stopDetail"] == detail
+    assert not {"posts", "views", "approx", "likes", "itemReason"} & r.keys()
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize(
+    "other",
+    [
+        dict(WITH_REFS, pk=456, user=dict(username=OWNER, pk="123")),
+        dict(WITH_REFS, pk="0000456", user=dict(username=OWNER, pk="00123")),
+        dict(WITH_REFS, id="not_the_same_field", pk=None),
+        dict(WITH_REFS, pk="opaque"),
+        dict(
+            WITH_REFS,
+            pk=789,
+            user=dict(username="other", pk=321),
+            code="Another",
+            public_view_count=7,
+        ),
+        dict(WITH_REFS, pk=789, code="Another", public_view_count=7),
+    ],
+)
+def test_unrelated_or_unconfirmed_ids_cannot_redirect_a_post(job, before, other):
+    r, following = independent(job, WITH_REFS, other, before=before)
+    assert r["status"] == following["status"] == "ok"
+    row = r["posts"][0] if job == P else r
+    assert row["views"] == 0 and row["approx"] is False and row["likes"] == 7
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize(
+    "change,field",
+    [
+        (dict(like_count=8), "likes"),
+        (dict(public_view_count=17), "views"),
+        (dict(text_post_app_info=dict(is_reply=False, view_count=9)), "views"),
+        (dict(text_post_app_info=dict(is_reply=False, like_count=-1)), "likes"),
+    ],
+)
+def test_outer_repeat_can_only_disprove_an_individual_measurement(job, before, change, field):
+    r, next_row = independent(job, WITH_REFS, WITH_REFS | change, before=before)
+    assert next_row["status"] == "ok"
+    data = r["posts"][0] if job == P else r
+    assert field not in data
+    if field == "views":
+        assert data["likes"] == 7 and "approx" not in data
+        if job == V:
+            assert r["status"] == "missing" and r["viewReason"] == "conflicting"
+        else:
+            assert r["status"] == "ok" and data["body"] == ROOT["caption"]["text"]
+    else:
+        assert data["views"] == 0 and data["approx"] is False
+
+
+def test_standalone_copy_never_adds_metrics_to_a_profile_card():
+    r, _ = independent(P, ROOT, dict(ROOT, like_count=9, view_count=10))
+    assert set(r["posts"][0]) == {"code", "at", "body"}
+
+
+@pytest.mark.parametrize("job", [P, V])
+def test_intra_object_duplicate_numeric_handle(job):
+    obj = json.dumps(WITH_REFS).replace('"pk": "456"', '"pk": 777,"pk": "456"')
+    (r,) = independent(job, WITH_REFS, obj)
+    assert r["status"] == "uncertain" and r["stopDetail"] == "conflicting_data"
+
+
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        dict(is_ad=True),
+        dict(text_post_app_info=dict(is_reply=False, reposted_post={"code": "OtherKey"})),
+    ],
+)
+def test_excluded_card_cannot_supply_or_refute_an_originals_metric(before, wrapper):
+    excluded = dict(WITH_REFS, **wrapper, public_view_count=999, direct_reply_count=25)
+    r = read(P, [excluded, WITH_REFS] if before else [WITH_REFS, excluded])
+    assert r["status"] == "ok" and len(r["posts"]) == 1
+    (post,) = r["posts"]
+    assert post["views"] == 0 and post["likes"] == 7 and "replies" not in post
