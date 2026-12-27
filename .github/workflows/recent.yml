@@ -1,0 +1,45 @@
+name: Recent
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '4,14,24,34,44,54 * 27-29 12 *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recent-single
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: >-
+      github.repository_id == '1500950573' &&
+      github.actor == github.repository_owner &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - id: window
+        env:
+          CONFIGURED: ${{ secrets.RECENT_URL != '' && secrets.RECENT_TOKEN != '' && 'yes' || 'no' }}
+        run: |
+          now=$(date -u +%s)
+          if [[ "$CONFIGURED" == yes ]] && (( now >= 1798329600 && now < 1798588800 )); then
+            echo "active=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.window.outputs.active == 'yes'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: steps.window.outputs.active == 'yes'
+        env:
+          HOST_CLASS: ${{ runner.environment }}
+          SCHEDULE: ${{ github.event.schedule }}
+          RECENT_URL: ${{ secrets.RECENT_URL }}
+          RECENT_TOKEN: ${{ secrets.RECENT_TOKEN }}
+        working-directory: src
+        run: |
+          ulimit -c 0
+          exec /usr/bin/python3 -B -E -S -m collector.recent </dev/null >/dev/null 2>&1
