@@ -20,7 +20,7 @@ from .metric_evidence import (
 )
 from .model import CODE, ORIGIN, handle, integer, target, url
 from .parse import Document, dict_or, display_values, metrics, objects, relation
-from .post_fields import readings, sponsored
+from .post_fields import COUNT_KEYS, readings, sponsored
 from .view_structure import classify
 
 MAX_ITEMS = 40
@@ -78,6 +78,32 @@ STOP_DETAILS = frozenset(
     }
 )
 ACCOUNT_ERRORS = frozenset({"account_private", "account_unavailable"})
+ROUTE_ATTRIBUTE = {"form": "action", "iframe": "src", "button": "formaction", "input": "formaction"}
+IDENTITY_KEYS = frozenset(
+    {
+        "code",
+        "user",
+        "username",
+        "taken_at",
+        "text_post_app_info",
+        "thread_items",
+        "caption",
+        "text",
+        "is_reply",
+        "reply_to_post_id",
+        "reply_to_post",
+        "reply_to_author",
+        "quoted_post",
+        "reposted_post",
+        "is_private",
+        "text_post_app_is_private",
+        "is_deleted",
+        "is_unavailable",
+        "is_ad",
+        "is_promoted",
+        "is_sponsored",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -132,6 +158,23 @@ class Limited(Exception):
                 self.fields = dict(stopReason=reason, retryAfter=retry, retrySeconds=seconds)
 
 
+def script_record(pairs):
+    """Do not silently replace evidence with the last occurrence of a key."""
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            if key in COUNT_KEYS:
+                # A local count dispute cannot overwrite a verified identity.
+                # integer() rejects this sentinel. It never leaves the worker.
+                value = object()
+            elif key in IDENTITY_KEYS or any(
+                IDENTITY_KEYS.intersection(obj) for obj in objects([record[key], value])
+            ):
+                raise Unverified("conflicting_data")
+        record[key] = value
+    return record
+
+
 class Page(Document):
     def __init__(self, source, *, track_links=True):
         self.locations = []
@@ -143,24 +186,49 @@ class Page(Document):
         self.has_base = False
         self.headings = []
         self.heading_stack = []
+        self.structured = False
         super().__init__(source)
+        if self.mode:
+            raise Unverified("html_invalid")
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if tag == "input" and (a.get("type") or "").lower() == "password":
+        if tag == "input" and any(
+            k == "type" and (v or "").strip().lower() == "password" for k, v in attrs
+        ):
             raise Limited("password_input")
-        if tag in {"form", "iframe"}:
-            route = a.get("action" if tag == "form" else "src") or ""
-            if match := GATE_PATH.search(unquote(route)):
-                raise Limited(match.lastgroup.replace("redirect_", "page_"))
-        if tag == "meta" and (a.get("http-equiv") or "").lower() == "refresh":
+        if tag in ROUTE_ATTRIBUTE:
+            for key, route in attrs:
+                if key == ROUTE_ATTRIBUTE[tag] and (
+                    match := GATE_PATH.search(unquote(route or ""))
+                ):
+                    raise Limited(match.lastgroup.replace("redirect_", "page_"))
+        if tag == "meta" and any(
+            k == "http-equiv" and (v or "").strip().lower() == "refresh" for k, v in attrs
+        ):
             raise Unverified("html_refresh")
-        if tag == "link" and a.get("rel") == "canonical":
+        if len(a) != len(attrs) and (
+            tag in {"meta", "link", "input", "form", "iframe", "script"}
+            or sum(k == "aria-label" for k, _ in attrs) > 1
+        ):
+            raise Unverified("html_invalid")
+        if tag == "script":
+            self.structured = (a.get("type") or "").partition(";")[0].strip().lower() in {
+                "application/json",
+                "application/ld+json",
+            }
+        if tag == "link" and "canonical" in (a.get("rel") or "").lower().split():
+            a["rel"] = "canonical"
             self.locations.append(a.get("href"))
-        if tag == "meta" and a.get("property") == "og:url":
-            self.locations.append(a.get("content"))
-        if tag == "meta" and (a.get("property") or a.get("name")) in DESCRIPTIONS:
-            self.descriptions.append(a.get("content") or "")
+        if tag == "meta":
+            for k in ("name", "property"):
+                if k in a:
+                    a[k] = (a[k] or "").strip().lower()
+            kind = a.get("property") or a.get("name")
+            if kind == "og:url":
+                self.locations.append(a.get("content"))
+            if kind in DESCRIPTIONS:
+                self.descriptions.append(a.get("content") or "")
         if tag == "base":
             self.has_base = True
         if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} or a.get("role") == "heading":
@@ -173,9 +241,25 @@ class Page(Document):
             if self.active_link is not None or len(a) != len(attrs):
                 self.bad_links = True
             self.active_link = (a.get("href"), len(self.text), len(self.labels))
-        super().handle_starttag(tag, attrs)
+        super().handle_starttag(tag, list(a.items()))
 
     def handle_endtag(self, tag):
+        if tag == self.mode == "script":
+            payload = "".join(self.buf).strip()
+            if payload.startswith(("{", "[")):
+                try:
+                    self.scripts.append(json.loads(payload, object_pairs_hook=script_record))
+                except Unverified:
+                    raise
+                except (ValueError, RecursionError):
+                    # Unrelated JavaScript need not be JSON. A declared JSON
+                    # data block that cannot be read is structurally unverified.
+                    if self.structured:
+                        raise Unverified("html_invalid") from None
+            self.mode = None
+            self.buf = []
+            self.structured = False
+            return
         if self.heading_stack and self.heading_stack[-1][0] == tag:
             _, start = self.heading_stack.pop()
             if start is not None:
@@ -498,6 +582,8 @@ def parse(source, owner, code, expected, now, *, http=200):
     if http != 200:
         raise OtherResponse
     if code is None:
+        if not doc.locations:
+            raise Unverified("location_mismatch")
         result = roots(doc, owner, now)
         if caption and not any(p["code"] == caption for p in result.get("posts", [])):
             raise Limited(signal)
