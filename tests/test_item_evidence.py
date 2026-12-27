@@ -229,10 +229,6 @@ def test_body_must_never_hide_other_signals(job, change):
         (metadata(KEY) + script(POST | {"is_reply": True}), "relation_unknown"),
         (metadata(KEY) + script(POST | {"taken_at": TIME + 1}), "time_mismatch"),
         (metadata(KEY) + script({"code": CODE}), "schema_changed"),
-        (
-            metadata(KEY) + script([POST | {"like_count": 1}, POST | {"like_count": 2}]),
-            "conflicting_data",
-        ),
         (metadata(KEY) + "<h1>Page not found</h1>", "access_ambiguous"),
     ],
 )
@@ -249,6 +245,58 @@ def test_machine_flag_without_notice_is_not_success(job, key):
     page = public(job, dict(POST, view_count=42, **{key: True}), "")
     _, (row,) = run([job, U], [page])
     assert row["status"] == "uncertain" and row["stopDetail"] == "access_ambiguous"
+
+
+def test_conflicting_profile_identity_halts():
+    page = public(P, dict(POST, like_count=1), "") + script(
+        dict(thread_items=[dict(post=dict(POST, taken_at=TIME - 1, like_count=1))])
+    )
+    calls, (row,) = run([P, V], [page])
+    assert (
+        calls == [AUTHOR]
+        and row["status"] == "uncertain"
+        and row["stopDetail"] == "conflicting_data"
+    )
+
+
+@pytest.mark.parametrize("views", [None, 0, 123])
+def test_changing_reaction_is_not_an_access_failure(views):
+    p = dict(POST, view_count=views, like_count=2, direct_reply_count=0)
+    page = metadata(KEY) + script([p, dict(p, like_count=3)])
+    calls, (row, other) = run([V, U], [page, public(U, OTHER, "")])
+    assert len(calls) == 2 and row["replies"] == 0 and "likes" not in row
+    assert other["status"] == "ok" and row["status"] == ("missing" if views is None else "ok")
+    assert row.get("views") == views and "stopReason" not in row
+
+
+def test_confirmed_reply_only_has_no_originals_and_no_recheck_command():
+    p = dict(
+        POST, text_post_app_info=dict(is_reply=True, reply_to_post_id="123", reply_to_author=A)
+    )
+    page = public(P, p, "")
+    calls, (row, other) = run([P, U], [page, public(U, OTHER, "")])
+    assert len(calls) == 2 and other["status"] == "ok"
+    assert row == dict(id=P["id"], user=NAME, status="missing", observedAt=NOW * 1000)
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"user": dict(username="other", is_private=False)},
+        {"user": dict(username=NAME)},
+        {"user": dict(username=NAME, is_private=True)},
+        {"is_reply": False},
+        {"taken_at": NOW + 123},
+        {"is_sponsored": True},
+        {"is_unavailable": True},
+        {"text_post_app_info": dict(is_reply=True)},
+        {"text_post_app_info": dict(is_reply=True, reply_to_post_id="0")},
+    ],
+)
+def test_uncertain_reply_only_keeps_halt(patch):
+    p = dict(POST, text_post_app_info=dict(is_reply=True, reply_to_post_id="123")) | patch
+    calls, (row,) = run([P, U], [public(P, p, "")])
+    assert calls == [AUTHOR] and row["status"] in {"limited", "uncertain"}
 
 
 def test_split_notice_heading_and_ordinary_nested_div():

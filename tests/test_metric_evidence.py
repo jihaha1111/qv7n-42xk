@@ -197,3 +197,11 @@ def test_profile_only_discovers_independent_thread_roots(field):
     (r,) = worker.run(request, reader=lambda _: source, clock=lambda: AT + 1000)["results"]
     assert r["status"] == "ok" and [p["code"] for p in r["posts"]] == [KEY]
     assert r["posts"][0]["views"] == 0
+
+
+def test_continuation_repeated_as_group_head_cannot_become_original():
+    p = dict(POST, code="Tail")
+    groups = [dict(thread_items=[dict(post=POST), dict(post=p)]), dict(thread_items=[dict(post=p)])]
+    page = f'<link rel="canonical" href="{PROFILE}"><script>' + json.dumps(groups) + "</script>"
+    r = worker.parse(page, USER, None, None, (AT + 1000) * 1000)
+    assert [post["code"] for post in r["posts"]] == [KEY]

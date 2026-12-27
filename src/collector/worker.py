@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 from .browser import status_of
 from .detail_header import standalone
-from .item_evidence import outside_caption, single_resource
+from .item_evidence import exact_page, outside_caption, single_resource
 from .metric_evidence import (
     DESCRIPTIONS,
     consistent,
@@ -279,16 +279,76 @@ def thread_groups(scripts):
                 )
 
 
+def only_replies(doc, owner, groups, now):
+    """An independently verified reply-only profile isn't an empty history."""
+    if not groups or not exact_page(doc, (owner, None)):
+        return False
+    for group in groups:
+        items = group.get("thread_items")
+        if not items or not isinstance(items, list):
+            return False
+        for item in items:
+            p = dict_or(dict_or(item).get("post"))
+            author = dict_or(p.get("user"))
+            info = dict_or(p.get("text_post_app_info"))
+            if author.get("is_private") or author.get("text_post_app_is_private"):
+                raise Limited("private_flag")
+            ts = p.get("taken_at")
+            parent = info.get("reply_to_post_id")
+            if (
+                author.get("is_private") is not False
+                or (author.get("username") or "").lower() != owner
+                or not CODE.fullmatch(p.get("code") or "")
+                or type(ts) is not int
+                or not 0 < ts * 1000 <= now
+                or sponsored(p)
+                or p.get("is_reply") is False
+                or info.get("is_reply") is not True
+                or type(parent) not in (int, str)
+                or not str(parent).isascii()
+                or not str(parent).isdecimal()
+                or not 0 < len(str(parent)) <= 32
+                or not int(parent)
+                or any(
+                    x.get(k)
+                    for x in (author, p, info)
+                    for k in ("is_deleted", "is_unavailable", "reposted_post")
+                )
+            ):
+                return False
+    return True
+
+
+def reactions(posts):
+    """Omit only a disputed reaction; never let it replace a verified view count."""
+    readings = {}
+    for post in posts:
+        for obj in (post, dict_or(post.get("text_post_app_info"))):
+            for key, value in values(obj).items():
+                if key in ("likes", "replies", "reposts", "quotes"):
+                    readings.setdefault(key, set()).add(value)
+    return {k: next(iter(v)) for k, v in readings.items() if len(v) == 1}
+
+
 def roots(doc, owner, now):
     rows = {}
-    for group in thread_groups(doc.scripts):
+    groups = list(thread_groups(doc.scripts))
+    tails = {
+        key
+        for g in groups
+        if isinstance(g.get("thread_items"), list)
+        for item in g["thread_items"][1:]
+        if isinstance(key := dict_or(dict_or(item).get("post")).get("code"), str)
+    }
+    for group in groups:
         items = group.get("thread_items")
         if not isinstance(items, list) or not items:
             continue
         post = items[0]["post"]
         info = dict_or(post.get("text_post_app_info"))
         if (
-            sponsored(post)
+            post.get("code") in tails
+            or sponsored(post)
             or post.get("reposted_post") is not None
             or info.get("reposted_post") is not None
             or relation(post, owner, set())
@@ -306,7 +366,7 @@ def roots(doc, owner, now):
             body = ""
         if not isinstance(body, str) or len(body.encode("utf-16-le")) > 10000:
             raise Unverified
-        row = dict(code=code, at=at, body=body, **values(post))
+        row = dict(code=code, at=at, body=body, **reactions([post]))
         counts = {
             v
             for obj in (post, info)
@@ -320,6 +380,8 @@ def roots(doc, owner, now):
         if rows.setdefault(code, row) != row or len(rows) > 12:
             raise Unverified("conflicting_data")
     if not rows:
+        if only_replies(doc, owner, groups, now):
+            return dict(status="missing")
         raise Unverified
     return {"status": "ok", "posts": list(rows.values())}
 
@@ -336,10 +398,8 @@ def detail(doc, owner, code, expected, now, *, source=None):
     at = times.pop()
     primary = primary_record(doc, code, matches)
     result = dict(code=code, at=at)
-    for p in matches if primary else ():
-        for k, v in values(p).items():
-            if result.setdefault(k, v) != v:
-                raise Unverified("conflicting_data")
+    if primary:
+        result.update(reactions(matches))
     m = metrics(doc, owner, code, initial=doc)
     if m["status"] == "missing":
         return dict(result, status="missing", viewReason=doc.missing_reason())
@@ -433,7 +493,7 @@ def parse(source, owner, code, expected, now, *, http=200):
         raise OtherResponse
     if code is None:
         result = roots(doc, owner, now)
-        if caption and not any(p["code"] == caption for p in result["posts"]):
+        if caption and not any(p["code"] == caption for p in result.get("posts", [])):
             raise Limited(signal)
     else:
         result = detail(doc, owner, code, expected, now, source=source)
