@@ -25,13 +25,14 @@ def clean(text):
     return " ".join(text.split())
 
 
-def unsafe(node):
+def unsafe(node, *, title_control=False):
     a = node.attrs
     return (
         node.excluded()
         or CSS_HIDE.search(a.get("style") or "")
-        or node.tag in {"button", "details", "summary", "iframe", "object", "del"}
-        or a.get("role") in {"button", "dialog", "tooltip", "alert", "tab", "menuitem"}
+        or (not title_control and (node.tag == "button" or a.get("role") == "button"))
+        or node.tag in {"details", "summary", "iframe", "object", "del"}
+        or a.get("role") in {"dialog", "tooltip", "alert", "tab", "menuitem"}
         or (a.get("role") == "link" and node.tag != "a")
         or any(k in a for k in ("data-ad", "data-sponsored", "data-ad-id", "popover"))
         or any(UNSAFE.search(a.get(k) or "") for k in ("class", "id", "aria-label", "data-testid"))

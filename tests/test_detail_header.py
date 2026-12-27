@@ -519,7 +519,7 @@ def test_non_target_heading_link_rejected(mode, href):
         (LINK, LINK + "Sponsored"),
         (LINK, LINK + '<time datetime="2001-01-01T00:00:00Z"></time>'),
         (TEXT, TEXT + TEXT),
-        (TEXT, TEXT.replace(BODY, "other")),
+        (TEXT, TEXT.replace(BODY, "reply")),
         (TEXT, "</article><article>" + TEXT),
         (TEXT, "<div hidden>" + TEXT + "</div>"),
         (TAIL, "<article>" + LINK + "</article>"),
@@ -574,3 +574,141 @@ def test_decorations_and_unmarked_containers_do_not_supply_identity():
         page.replace(TEXT, "<blockquote>" + TEXT + "</blockquote>"),
     ]:
         assert evaluate(conflict)["status"] == "missing"
+
+
+def partial_page(mode="both"):
+    return repeated_page(mode).replace(TEXT, "<p>Synthetic sample…</p>")
+
+
+@pytest.mark.parametrize("mode", ["title", "both", "blank", "icon", "nested"])
+@pytest.mark.parametrize("body", ["", "other", "<span>short…</span>", "different line breaks"])
+def test_page_metric_no_dom_caption_dependency(mode, body):
+    row = evaluate(repeated_page(mode).replace(TEXT, body))
+    assert row["status"] == "ok" and row["viewReason"] == "label"
+    assert row["views"] == 123 and row["approx"] is False
+    assert "viewChecks" not in row and "viewStructure" not in row
+
+
+@pytest.mark.parametrize(
+    "css",
+    [
+        "[hidden]{display:none}",
+        ".unrelated * {display:none}",
+        '[aria-hidden="true"] > * {visibility:hidden}',
+        ".card[hidden] span {opacity:0}",
+        "[data-absent] .control{display:none}",
+        "button[disabled] *{display:none}",
+        "span.unrelated, .ghost *{display:none}",
+        "@media screen{.unrelated span {display:none}}",
+        'div[data-other="unmatched"]{display:none}',
+        '[role="menu"] *{visibility:hidden}',
+    ],
+)
+def test_unrelated_hiding_rule(css):
+    page = partial_page().replace(VALUE, '<div class="control"><span>123 views</span></div>')
+    assert evaluate(page + f"<style>{css}</style>")["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "css",
+    [
+        "*",
+        ".control *",
+        "[data-widget]",
+        '[data-widget="stat"]',
+        '[class="control"] span',
+        ".control > span",
+        "div.control",
+        "h1",
+        "time",
+        "article",
+        ".unrelated, .control",
+        "[role=button] *",
+        "div[data-widget] > *",
+    ],
+)
+def test_applicable_hiding_rule(css):
+    page = partial_page().replace(
+        VALUE, '<div data-widget="stat" class="control" role="button"><span>123 views</span></div>'
+    )
+    assert (
+        evaluate(page + f"<style>{css} {{ display: none !important }}</style>")["status"]
+        == "missing"
+    )
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        (TITLE, '<div role="button">' + TITLE + "</div>"),
+        (VALUE, '<span role="button">123 views</span>'),
+        (VALUE, '<div role="button"><span>123 views</span></div>'),
+        (TITLE + VALUE, '<div role="button">' + TITLE + VALUE + "</div>"),
+        (
+            TITLE + VALUE,
+            '<div class="a b c d e f"><div>'
+            + TITLE
+            + '</div><div role="button">'
+            + VALUE
+            + "</div></div>",
+        ),
+        ('<a href="' + SELF + '">' + TITLE, '<a role="button" href="' + SELF + '">' + TITLE),
+    ],
+)
+def test_isolated_heading_control(old, new):
+    page = partial_page()
+    assert old in page
+    assert evaluate(page.replace(old, new, 1))["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        (VALUE, '<span role="button" hidden>123 views</span>'),
+        (VALUE, '<span role="button" aria-haspopup="menu">123 views</span>'),
+        (VALUE, '<span role="button" class="ad">123 views</span>'),
+        (VALUE, '<span role="button" style="display:none">123 views</span>'),
+        (VALUE, '<span role="button" aria-hidden="true">123 views</span>'),
+        (VALUE, '<span role="button" data-ad="1">123 views</span>'),
+        (VALUE, '<div role="button">' + VALUE + "more</div>"),
+        (VALUE, "<article>" + VALUE + "</article>"),
+        (VALUE, '<div role="button"><p>' + VALUE + "</p></div>"),
+        (TITLE, "<h1>Profile</h1>"),
+        (TITLE, TITLE + TITLE),
+        (VALUE, VALUE + VALUE),
+        (VALUE, VALUE + " 456 views"),
+        (META, META + TAIL),
+        (META, META.split("<meta")[0]),
+        (LINK, LINK.replace(SELF, OTHER)),
+        (LINK, LINK + LINK),
+        (LINK, LINK.replace(WHEN, "2010-01-01T00:00:00Z")),
+        (LINK, LINK + "Sponsored"),
+        (LINK, LINK + '<a href="' + OTHER + '">other</a>'),
+        (LINK, "</article><article>" + LINK),
+        (AUTHOR, AUTHOR.replace(NAME, "other")),
+        (AUTHOR, ""),
+        ('<a href="' + SELF + '">' + TITLE, '<a href="' + OTHER + '">' + TITLE),
+    ],
+)
+def test_partial_body_vetoes(old, new):
+    page = partial_page()
+    assert old in page
+    row = evaluate(page.replace(old, new, 1))
+    assert row["status"] == "missing" and "views" not in row
+
+
+@pytest.mark.parametrize(
+    "posts",
+    [
+        [dict(POST, caption={"text": "123 views"}), REPLY],
+        [dict(POST, caption={"text": "777 views"}), REPLY],
+        [POST, dict(REPLY, caption={"text": "123 views"})],
+        [POST, dict(POST, caption={"text": "different"}), REPLY],
+        [POST, dict(REPLY, caption=POST["caption"])],
+        [dict(POST, is_ad=True), REPLY],
+        [dict(POST, caption=None), REPLY],
+        [dict(POST, text_post_app_info={"reply_to_post_id": None}), REPLY],
+    ],
+)
+def test_partial_body_never_ignores_script_conflicts(posts):
+    assert evaluate(partial_page(), posts)["status"] == "missing"
