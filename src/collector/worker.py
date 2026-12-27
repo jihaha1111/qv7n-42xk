@@ -29,6 +29,7 @@ from .metric_evidence import (
     header_dispute,
     linked_dispute,
     primary_record,
+    publication_conflict,
     supported,
     verified_header,
 )
@@ -197,6 +198,7 @@ class Page(Document):
         self.track_links = track_links
         self.links = []
         self.active_link = None
+        self.linked_dates = set()
         self.bad_links = False
         self.has_base = False
         self.headings = []
@@ -260,6 +262,8 @@ class Page(Document):
             if self.active_link is not None or len(a) != len(attrs):
                 self.bad_links = True
             self.active_link = (a.get("href"), len(self.text), len(self.labels))
+        if tag == "time" and self.active_link and a.get("datetime"):
+            self.linked_dates.add(a["datetime"])
         super().handle_starttag(tag, list(a.items()))
 
     def handle_endtag(self, tag):
@@ -539,6 +543,8 @@ def detail(doc, owner, code, expected, now, *, source=None):
         raise Unverified("time_mismatch")
     at = times.pop()
     primary = primary_record(doc, code, direct)
+    if primary and expected == at and publication_conflict(source, doc, (owner, code), at):
+        raise Unverified("time_mismatch")
     result = dict(code=code, at=at)
     fields, disputed = readings(matches)
     if len(matches) != len(direct):

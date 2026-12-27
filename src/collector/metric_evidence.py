@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from .detail_header import TITLES, caption, clean, inside, link_key, standalone, unsafe
@@ -147,36 +148,27 @@ def _source(layout, basis, candidate):
     return node
 
 
-def _owned_link(layout, node, doc, expected, at):
-    """A permalink alone can be a recommendation. Require the target article too."""
-    if not exact_page(doc, expected) or not at:
-        return False
-    parent_link = next((n for n in node.lineage() if n.tag == "a"), None)
-    cards = [n for n in node.lineage() if n.card()]
-    if not parent_link or link_key(parent_link) != expected or len(cards) != 1:
-        return False
-    card = cards[0]
+def _article_evidence(layout, card, doc, expected):
+    """Identify the article independently of the number and timestamp it displays."""
     if card.tag != "article" and card.attrs.get("role") != "article":
-        return False
+        return None
     body = caption(doc, expected[1])
     if not body:
-        return False
+        return None
     indices = [i for i, w in enumerate(layout.words) if clean(w) == body]
     if len(indices) != 1 or not card.start <= indices[0] < card.end:
-        return False
+        return None
     body_node = layout.parents[indices[0]]
-    if inside(body_node, parent_link) or inside(node, body_node):
-        return False
     author, times = [], []
     for n in layout.elements:
         if n is card:
             continue
         if n.card() and (inside(n, card) or n.start < card.start):
-            return False
+            return None
         if n.tag == "a" and n.start < card.start:
             link = link_key(n)
             if link and link[1] and link != expected:
-                return False
+                return None
         if not inside(n, card):
             continue
         if n.tag == "time":
@@ -186,21 +178,101 @@ def _owned_link(layout, node, doc, expected, at):
             if link == (expected[0], None):
                 author.append(n)
             elif link != expected:
-                return False
+                return None
     if len(times) != 1 or len(author) != 1:
-        return False
+        return None
     stamp = times[0]
     date_link = next((n for n in stamp.lineage() if n.tag == "a"), None)
-    if not date_link or date_link is parent_link or link_key(date_link) != expected:
+    if not date_link or link_key(date_link) != expected:
+        return None
+    if not (author[0].end <= date_link.start <= date_link.end <= indices[0]):
+        return None
+    return stamp, date_link, author[0], body_node, indices[0]
+
+
+def _owned_link(layout, node, doc, expected, at):
+    """A permalink alone can be a recommendation. Require the target article too."""
+    if not exact_page(doc, expected) or not at:
+        return False
+    parent_link = next((n for n in node.lineage() if n.tag == "a"), None)
+    cards = [n for n in node.lineage() if n.card()]
+    if not parent_link or link_key(parent_link) != expected or len(cards) != 1:
+        return False
+    article = _article_evidence(layout, cards[0], doc, expected)
+    if not article:
+        return False
+    stamp, date_link, author, body_node, index = article
+    if (
+        date_link is parent_link
+        or index >= parent_link.start
+        or inside(body_node, parent_link)
+        or inside(node, body_node)
+    ):
         return False
     when = datetime.fromisoformat(stamp.attrs.get("datetime") or "")
     if not when.tzinfo or when.timestamp() * 1000 != at:
         return False
-    if not (author[0].end <= date_link.start <= date_link.end <= indices[0] < parent_link.start):
-        return False
-    proof = [body_node, node, stamp, author[0]]
+    proof = [body_node, node, stamp, author]
     return not any(unsafe(n) for part in proof for n in part.lineage()) and not hidden_evidence(
         layout, proof
+    )
+
+
+ABSOLUTE_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ](?:[0-9]{2}:){2}[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-5][0-9])"
+)
+EDITED = re.compile(r"edited|updated|modified|수정|편집", re.I)
+
+
+def _different_second(value, at):
+    if not value or not ABSOLUTE_TIME.fullmatch(value):
+        return False
+    try:
+        dt = datetime.fromisoformat(value)
+        # Machine publication times identify a whole second. Fractions
+        # within that second are not evidence of two different publications.
+        return int(dt.replace(microsecond=0).timestamp()) != at // 1000
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
+def publication_conflict(source, doc, expected, at):
+    """Only a separately attributable publication clock can veto a stored reading."""
+    if not source or not any(_different_second(t, at) for t in doc.linked_dates):
+        return False
+    if not exact_page(doc, expected):
+        return False
+    layout = Layout(source, doc.text)
+    card = next((n for n in layout.elements if n.card()), None)
+    if layout.ambiguous or card is None:
+        return False
+    proof = _article_evidence(layout, card, doc, expected)
+    if not proof:
+        return False
+    stamp, date_link, author, body, _ = proof
+    if stamp.start == stamp.end or author.start == author.end:
+        return False
+    if (
+        clean(" ".join(layout.words[author.start : author.end])).casefold().removeprefix("@")
+        != expected[0]
+    ):
+        return False
+    if not _different_second(stamp.attrs.get("datetime"), at):
+        return False
+    for node in (stamp, date_link):
+        if (node.attrs.get("itemprop") or "").casefold() not in ("", "datepublished"):
+            return False
+        if any(
+            EDITED.search(node.attrs.get(k) or "")
+            for k in ("title", "aria-label", "class", "data-testid")
+        ):
+            return False
+    if EDITED.search(" ".join(layout.words[date_link.start : date_link.end])):
+        return False
+    evidence = [stamp, author, body, *layout.parents[stamp.start : stamp.end]]
+    return not any(unsafe(n) for part in evidence for n in part.lineage()) and not hidden_evidence(
+        layout, evidence
     )
 
 

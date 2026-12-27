@@ -513,7 +513,6 @@ def test_non_target_heading_link_rejected(mode, href):
         (AUTHOR, AUTHOR.replace(NAME, "other")),
         (AUTHOR, ""),
         (LINK, LINK.replace(SELF, OTHER)),
-        (LINK, LINK.replace(WHEN, "2001-01-01T00:00:00Z")),
         (LINK, LINK + LINK),
         (LINK, LINK + '<a href="' + OTHER + '">other</a>'),
         (LINK, LINK + "Sponsored"),
@@ -531,6 +530,14 @@ def test_repeated_heading_veto(before, after):
     assert before in page
     row = evaluate(page.replace(before, after, 1))
     assert row["status"] == "missing" and "views" not in row and "approx" not in row
+
+
+def test_repeated_heading_date_disagrees_with_the_same_verified_post():
+    page = repeated_page("title")
+    assert LINK in page
+    row = evaluate(page.replace(LINK, LINK.replace(WHEN, "2001-01-01T00:00:00Z"), 1))
+    assert row["status"] == "uncertain" and row["stopDetail"] == "time_mismatch"
+    assert not {"views", "approx", "likes", "replies", "itemReason"} & row.keys()
 
 
 @pytest.mark.parametrize(

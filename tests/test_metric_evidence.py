@@ -133,7 +133,6 @@ def test_owned_count_survives_unrelated_script(value, expected, rounded, channel
         lambda c: c.replace(COUNT, COUNT.replace("120 views", "It got 120 views")),
         lambda c: c.replace(COUNT, '<div role="dialog">' + COUNT + "</div>"),
         lambda c: c.replace(BYLINE, BYLINE.replace(LINK, OTHER)),
-        lambda c: c.replace(BYLINE, BYLINE.replace(DATE, "2026-01-01T00:00:00Z")),
         lambda c: c.replace(BYLINE, ""),
         lambda c: c.replace(BODY, ""),
         lambda c: c.replace(BODY, BODY + BODY),
@@ -413,7 +412,6 @@ def test_page_heading_without_a_competing_section(heading):
     "mutate",
     [
         lambda s: s.replace(LINK, OTHER, 1),
-        lambda s: s.replace(DATE, "2000-01-01T00:00:00Z"),
         lambda s: s.replace(PROFILE + '">', url("other") + '">'),
         lambda s: s.replace("Thread", "Other"),
         lambda s: s.replace("120 views", "120 views today"),
@@ -429,3 +427,84 @@ def test_page_heading_without_a_competing_section(heading):
 def test_combined_title_and_counter_need_the_same_proof_without_suggestions(mutate):
     text = f'<a href="{LINK}"><h1>Thread</h1><span>120 views</span></a><article>{BYLINE}{BODY}</article>'
     missing(read(mutate(text)))
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_independent_publication_time_disagreement_even_without_a_machine_counter(mixed):
+    if mixed:
+        text = ARTICLE.replace(BYLINE, BYLINE.replace(DATE, "2026-01-01T00:00:00Z"))
+        row = read(text, [POST, EXTRA])
+    else:
+        text = f'<a href="{LINK}"><h1>Thread</h1><span>120 views</span></a><article>{BYLINE}{BODY}</article>'
+        row = read(text.replace(DATE, "2000-01-01T00:00:00Z"))
+    assert row["status"] == "uncertain" and row["stopDetail"] == "time_mismatch"
+    assert not {"views", "approx", "likes", "replies", "itemReason"} & row.keys()
+
+
+@pytest.mark.parametrize("field", ["public_view_count", "view_count", "like_count"])
+@pytest.mark.parametrize("seconds", [-3600, -1, 1, 3600])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_dedicated_article_time_conflict_blocks_a_structured_measurement(field, seconds, mixed):
+    altered = datetime.fromtimestamp(AT + seconds, UTC).isoformat()
+    value = 120 if field == "view_count" else 0
+    data = dict(POST, **{field: value})
+    page = ARTICLE.replace(DATE, altered).replace("120 views", f"{value} views")
+    if field == "like_count":
+        page = page.replace(COUNT, "")
+    r = read(page, [data, EXTRA] if mixed else [data])
+    assert r["status"] == "uncertain" and r["stopDetail"] == "time_mismatch"
+    assert r["stopReason"] == "unverified"
+    assert not {"views", "approx", "likes", "replies", "itemReason", "viewReason"} & r.keys()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        DATE,
+        DATE.replace("+00:00", "Z"),
+        DATE.replace("+00:00", ".999999+00:00"),
+        "2023-11-15T07:13:20+09:00",
+        "2023-11-14T14:13:20-0800",
+        "2023-11-14T22:13Z",
+        "2023-11-14T23:15:20+09:60",
+        "2023-11-15",
+        "2023-11-15T07:13:20",
+        "unstructured",
+        "",
+    ],
+)
+def test_absolute_time_precision_or_unknown_value_is_not_a_conflict(value):
+    r = read(ARTICLE.replace(DATE, value), [dict(POST, public_view_count=120)])
+    assert r["status"] == "ok" and r["views"] == 120
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        lambda s: s.replace(LINK, OTHER),
+        lambda s: s.replace(PROFILE, url("other"), 1),
+        lambda s: s.replace(BODY, "<p>other</p>"),
+        lambda s: s.replace("<article>", "<article hidden>"),
+        lambda s: s.replace("<article>", '<article class="recommendation">'),
+        lambda s: s.replace("<article>", '<article data-ad="true">'),
+        lambda s: s.replace("<time ", '<time aria-hidden="true" '),
+        lambda s: s.replace("<time ", '<time itemprop="dateModified" '),
+        lambda s: s.replace("<time ", '<time aria-label="edited" '),
+        lambda s: s.replace("<time ", '<time title="수정됨" '),
+        lambda s: s.replace("now</time>", "Edited yesterday</time>"),
+        lambda s: s.replace(f"@{USER}</a>", "@someone_else</a>"),
+        lambda s: s.replace("<time ", '<time class="last-updated" '),
+        lambda s: s.replace("<time ", '<time style="display:none" '),
+        lambda s: s.replace("now</time>", "</time>"),
+        lambda s: (
+            s.replace("<time ", '<time class="irrelevant" ')
+            + "<style>.irrelevant{display:none}</style>"
+        ),
+        lambda s: "<article>not the target</article>" + s,
+        lambda s: ARTICLE + s.replace(BODY, "<p>other</p>"),
+    ],
+)
+def test_other_hidden_or_edited_time_cannot_veto_a_valid_counter(variant):
+    page = variant(ARTICLE.replace(DATE, "2023-11-14T23:13:20Z"))
+    r = read(page, [dict(POST, public_view_count=120)])
+    assert r["status"] == "ok" and r["views"] == 120
