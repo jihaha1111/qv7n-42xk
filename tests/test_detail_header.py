@@ -223,3 +223,141 @@ def test_before_is_not_an_admission_rule():
     ]:
         row = evaluate(page)
         assert row["viewStructure"] == expected and row["status"] == "missing"
+
+
+SINGLE = PAGE.replace(META, META.split("<meta")[0]).replace(NAV, "")
+ALLOWED = [
+    {"layout_ok", "layout_bad"},
+    {"meta_both", "meta_single", "meta_other"},
+    {"main_ok", "main_none", "main_many"},
+    {"title_clean", "title_outside", "title_other"},
+    {"prior_empty", "prior_card", "prior_same", "prior_other", "prior_none"},
+    {"first_same", "first_other", "first_none"},
+    {"date_link", "date_same", "date_other", "date_none"},
+    {"author_ok", "author_other", "author_none"},
+    {"body_ok", "body_shared", "body_other", "body_none"},
+    {"root_explicit", "root_verified", "root_other"},
+]
+
+
+def evidence(page, posts=None):
+    row = evaluate(page, posts)
+    assert row["status"] == "missing" and row["viewReason"] == "mixed_label_unbound"
+    assert "views" not in row and "approx" not in row
+    items = row["viewChecks"]
+    assert isinstance(items, list) and len(items) == 10
+    assert all(v in allowed for v, allowed in zip(items, ALLOWED, strict=True))
+    return items
+
+
+def test_independent_observations_even_when_layout_and_metadata_fail():
+    base = evidence(SINGLE)
+    assert base == [
+        "layout_ok",
+        "meta_single",
+        "main_ok",
+        "title_clean",
+        "prior_none",
+        "first_same",
+        "date_link",
+        "author_ok",
+        "body_ok",
+        "root_explicit",
+    ]
+    assert evidence(SINGLE + "<div>") == ["layout_bad", *base[1:]]
+    assert evidence(SINGLE.replace("<main>", "<div>").replace("</main>", "</div>")) == [
+        *base[:2],
+        "main_none",
+        "title_outside",
+        *base[4:],
+    ]
+    assert evidence(SINGLE + META)[1] == "meta_other"
+    assert evidence(SINGLE + "<main></main>")[2] == "main_many"
+    assert evidence(SINGLE.replace(TITLE, ""))[3] == "title_other"
+
+
+@pytest.mark.parametrize(
+    "slot",
+    [
+        "<li></li>",
+        "<li>  </li>",
+        '<div role="listitem"></div>',
+        "<li><div><span></span></div></li>",
+    ],
+)
+def test_blank_scaffolding_only(slot):
+    assert evidence(slot + SINGLE)[4] == "prior_empty"
+    for page in (PAGE, PAGE.replace(TAIL, "")):
+        row = evaluate(page.replace(NAV, slot))
+        assert row["status"] == "ok" and row["views"] == 123 and row["viewReason"] == "label"
+        assert "viewChecks" not in row and "viewStructure" not in row
+
+
+@pytest.mark.parametrize(
+    "prior,reason",
+    [
+        ('<li><a href="' + OTHER + '"></a></li>', "prior_other"),
+        ('<li><a href="' + SELF + '"></a></li>', "prior_same"),
+        ('<li><a href="' + SELF + '"></a><a href="' + OTHER + '"></a></li>', "prior_other"),
+        ('<li><a href="/other"></a></li>', "prior_card"),
+        ("<li><span><img></span></li>", "prior_card"),
+        ("<li><time></time></li>", "prior_card"),
+        ('<li><span aria-label="example"></span></li>', "prior_card"),
+        ('<li><div onclick="ignored"></div></li>', "prior_card"),
+        ('<li><span class="ad"></span></li>', "prior_card"),
+        ('<li role="article"></li>', "prior_card"),
+        ("<li>item</li>", "prior_card"),
+        ("<article></article>", "prior_card"),
+        ("<blockquote></blockquote>", "prior_card"),
+        ("<li><span>text</span></li>", "prior_card"),
+        ('<div role="listitem"><svg></svg></div>', "prior_card"),
+    ],
+)
+def test_prior_boundaries_are_not_empty_shells(prior, reason):
+    items = evidence(PAGE.replace(NAV, prior))
+    assert items[1] == "meta_both" and items[4:6] == [reason, "first_same"]
+
+
+def test_remaining_checks_distinguish_sources():
+    assert evidence(SINGLE.replace(LINK, LINK.replace(SELF, OTHER)))[5:7] == [
+        "first_other",
+        "date_same",
+    ]
+    assert evidence(SINGLE.replace(LINK, "").replace(TAIL, ""))[5:7] == ["first_none", "date_none"]
+    assert evidence(SINGLE.replace(WHEN, "not-a-date"))[6] == "date_other"
+    assert evidence(SINGLE.replace(LINK, LINK + LINK))[6] == "date_other"
+    assert evidence(SINGLE.replace(AUTHOR, AUTHOR.replace(NAME, "other")))[7] == "author_other"
+    assert evidence(SINGLE.replace(AUTHOR, ""))[7] == "author_none"
+    assert evidence(SINGLE.replace(TEXT, TEXT + TEXT))[8] == "body_shared"
+    assert evidence(SINGLE, [POST, dict(REPLY, caption=POST["caption"])])[8] == "body_shared"
+    assert evidence(SINGLE.replace(TEXT, ""))[8] == "body_other"
+    assert evidence(SINGLE, [dict(POST, caption=None), REPLY])[8] == "body_none"
+    assert (
+        evidence(SINGLE, [dict(POST, text_post_app_info={"reply_to_post_id": None}), REPLY])[9]
+        == "root_verified"
+    )
+    assert evidence(SINGLE, [dict(REPLY, quoted_post=POST)])[9] == "root_other"
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        PAGE,
+        SINGLE + VALUE,
+        SINGLE + "<div>345 views</div>",
+        SINGLE.replace(VALUE, ""),
+        SINGLE.replace(VALUE, '<span aria-label="123 views"></span>'),
+        SINGLE + '<input type="password">',
+        SINGLE + '<a href="bad">',
+        SINGLE.replace(VALUE, "<div>" * 130 + VALUE + "</div>" * 130),
+    ],
+)
+def test_no_partial_checks(page):
+    row = evaluate(page)
+    if (
+        row.get("viewStructure") not in ("duplicate", "invalid")
+        and row.get("viewReason") == "mixed_label_unbound"
+    ):
+        assert row["viewChecks"][0] == "layout_bad"
+    else:
+        assert "viewChecks" not in row

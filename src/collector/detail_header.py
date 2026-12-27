@@ -174,16 +174,9 @@ def primary(layout, expected, at, end):
     return link, stamps[0]
 
 
-def body_verified(layout, expected, identity, main, group, text):
+def body_nodes(layout, text):
     # One complete DOM caption, not a prefix, a substring or a metadata title.
-    link, stamp = identity
-    owners = []
-    bodies = []
     for n in layout.elements:
-        if n.tag == "a" and link_key(n) == (expected[0], None):
-            name = "".join(layout.words[n.start : n.end]).strip().lower().removeprefix("@")
-            if name == expected[0] and group.end <= n.start and n.end <= link.start:
-                owners.append(n)
         if (
             n.tag in {"span", "div", "p", "bdi"}
             and n.end > n.start
@@ -192,7 +185,18 @@ def body_verified(layout, expected, identity, main, group, text):
             and text.startswith(clean(layout.words[n.start]))
             and clean(" ".join(layout.words[n.start : n.end])) == text
         ):
-            bodies.append(n)
+            yield n
+
+
+def body_verified(layout, expected, identity, main, group, text):
+    link, stamp = identity
+    owners = []
+    bodies = list(body_nodes(layout, text))
+    for n in layout.elements:
+        if n.tag == "a" and link_key(n) == (expected[0], None):
+            name = "".join(layout.words[n.start : n.end]).strip().lower().removeprefix("@")
+            if name == expected[0] and group.end <= n.start and n.end <= link.start:
+                owners.append(n)
     if len(owners) != 1 or len({(n.start, n.end) for n in bodies}) != 1:
         return False
     owner, body = owners[0], bodies[-1]
@@ -254,6 +258,8 @@ def body_verified(layout, expected, identity, main, group, text):
 def harmless(node):
     # Empty navigation slots are not a timeline. A real permalink still vetoes
     # acceptance in primary(), even if its anchor contains no visible text.
+    if node.empty_shell and node.start == node.end and not unsafe(node):
+        return True
     return (node.tag == "li" or node.attrs.get("role") == "listitem") and any(
         n.tag == "nav" or n.attrs.get("role") == "navigation" for n in node.lineage()
     )

@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 
-from .detail_header import harmless, resolve
+from .detail_header import harmless, resolve, unsafe
 from .model import ORIGIN, target
 from .parse import PATTERNS, dict_or, display_values
+from .view_checks import checks
 
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 TITLES = {"thread", "스레드"}
@@ -27,6 +28,7 @@ class Element:
     parent: Element | None
     start: int
     end: int
+    empty_shell: bool = False
 
     def lineage(self):
         node = self
@@ -84,6 +86,16 @@ class Layout(HTMLParser):
             self.ambiguous = True
         index = len(self.parents)
         node = Element(tag, a, self.stack[-1], index, index)
+        # Bottom-up proof of a blank wrapper. Links, media, event handlers,
+        # accessibility text and all unrecognised descendants break the proof.
+        node.empty_shell = (
+            tag in {"li", "div", "span"}
+            and a.keys() <= {"class", "role"}
+            and ("role" not in a or a["role"] == "listitem")
+            and not unsafe(node)
+        )
+        if not node.empty_shell:
+            self.stack[-1].empty_shell = False
         self.elements.append(node)
         if key := a.get("id"):
             if key in self.ids:
@@ -102,7 +114,12 @@ class Layout(HTMLParser):
                 if i != len(self.stack) - 1:
                     self.ambiguous = True
                 while len(self.stack) > i:
-                    self.stack.pop().end = len(self.parents)
+                    closed = self.stack.pop()
+                    closed.end = len(self.parents)
+                    if closed.start != closed.end:
+                        closed.empty_shell = False
+                    if not closed.empty_shell:
+                        self.stack[-1].empty_shell = False
                 return
         self.ambiguous = True
 
@@ -301,10 +318,10 @@ def classify(source, doc, expected, at):
                 if not display_values(match.group()):
                     continue
                 if found is not None:
-                    return "duplicate", None
+                    return "duplicate", None, None
                 found = match
         if found is None:
-            return "invalid", None
+            return "invalid", None, None
         stop = found.start() + len(found.group().rstrip())
         layout = Layout(source, doc.text)
         offset = 0
@@ -318,22 +335,27 @@ def classify(source, doc, expected, at):
                 break
             offset += len(word) + 1
         if start is None or end is None:
-            return "invalid", None
+            return "invalid", None, None
+        position = script_position(doc.scripts, expected[1])
         if any(n.excluded() for p in layout.parents[start:end] for n in p.lineage()):
-            return "excluded", None
+            return (
+                "excluded",
+                None,
+                checks(layout, doc, expected, at, start, end, "excluded", "excluded", position),
+            )
         form = "single" if end == start + 1 else "split"
         if found.start() != first or stop != offset + len(doc.text[end - 1]):
             form = "inline"
         area = region(layout, start, form)
         order = location(layout, expected, start)
-        position = script_position(doc.scripts, expected[1])
         if area == "heading" and form == "single" and position != "nested":
             value = resolve(layout, doc, expected, at, start, end)
             if value is not None:
-                return None, value
+                return None, value, None
+        shape = f"{area}_{order}_{position}_{form}"
         if area == "heading" and order == "first" and position == "root" and not doc.bad_links:
             if bound(layout, expected, at, start, end):
-                return "bound", None
-        return f"{area}_{order}_{position}_{form}", None
+                shape = "bound"
+        return shape, None, checks(layout, doc, expected, at, start, end, area, form, position)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
-        return "invalid", None
+        return "invalid", None, None

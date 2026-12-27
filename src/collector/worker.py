@@ -252,11 +252,13 @@ def parse(source, owner, code, expected, now):
         return roots(doc, owner, now)
     row = detail(doc, owner, code, expected, now)
     if row.get("viewReason") == "mixed_label_unbound":
-        shape, value = classify(source, doc, (owner, code), row["at"])
+        shape, value, checks = classify(source, doc, (owner, code), row["at"])
         if value is not None and expected == row["at"]:
             row.update(status="ok", viewReason="label", views=value[0], approx=value[1])
         else:
             row["viewStructure"] = shape or "invalid"
+            if checks is not None:
+                row["viewChecks"] = checks
     return row
 
 

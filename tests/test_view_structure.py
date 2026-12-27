@@ -36,7 +36,7 @@ def run(body, data=DATA):
 
 def structure(body, data=DATA):
     row = run(body, data)
-    assert set(row) == {"code", "at", "status", "viewReason", "viewStructure"}
+    assert set(row) - {"viewChecks"} == {"code", "at", "status", "viewReason", "viewStructure"}
     assert row["status"] == "missing" and row["viewReason"] == "mixed_label_unbound"
     return row["viewStructure"]
 
@@ -151,4 +151,5 @@ def test_json_context(data, position):
 )
 def test_unrelated_path_unchanged(body, data, monkeypatch):
     monkeypatch.setattr(worker, "classify", lambda *_: pytest.fail("unexpected classification"))
-    assert "viewStructure" not in run(body, data)
+    row = run(body, data)
+    assert "viewStructure" not in row and "viewChecks" not in row
