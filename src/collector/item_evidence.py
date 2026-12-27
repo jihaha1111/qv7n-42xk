@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from .access_evidence import EMBEDDED_FIELDS, evidence_objects
 from .detail_header import clean, inside, link_key, unsafe
 from .model import target
 from .parse import dict_or, objects, owner_of, relation
@@ -173,6 +174,11 @@ def single_resource(source, doc, owner, code, expected_at):
             matches.append(obj)
     if not authors or (code and not matches):
         return "unknown"
+    if not any(
+        (obj.get("code") == code if code else owner_of(obj) == owner)
+        for obj in evidence_objects(doc.scripts, omit=EMBEDDED_FIELDS)
+    ):
+        return "unknown"
     private = ("is_private", "text_post_app_is_private")
     if reason == "account_private":
         if all(_positive(a, *private) and not _blocked(a) for a in authors) and not any(
@@ -255,6 +261,8 @@ def outside_caption(source, doc, owner, code, expected_at, signal):
     if len(matches) != 1:
         return False
     post = matches[0]
+    if not any(obj is post for obj in evidence_objects(doc.scripts, omit=EMBEDDED_FIELDS)):
+        return False
     key = post.get("code")
     when = post.get("taken_at")
     if not key or type(when) is not int or (code and key != code):

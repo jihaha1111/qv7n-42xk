@@ -93,6 +93,14 @@ ERROR_SIGNALS = {
 FAILURE_FIELDS = ("message", "error_type", "error_code", "error")
 REDIRECT_FIELDS = ("redirect", "redirect_url")
 CONTENT_FIELDS = frozenset({"caption", "text", "body", "biography", "description"})
+SECONDARY_FIELDS = CONTENT_FIELDS | {
+    "suggestions",
+    "suggested_users",
+    "recommended_posts",
+    "related_posts",
+    "recommendations",
+}
+EMBEDDED_FIELDS = SECONDARY_FIELDS | {"quoted_post", "reply_to_post", "reposted_post"}
 RESOURCE_FLAGS = ("is_private", "text_post_app_is_private", "is_deleted", "is_unavailable")
 
 
@@ -146,7 +154,7 @@ def error_signal(scripts):
     return next(iter(signals), None)
 
 
-def evidence_objects(scripts):
+def evidence_objects(scripts, *, omit=CONTENT_FIELDS):
     """Do not treat user-authored content as a second identity record."""
     stack = [scripts]
     while stack:
@@ -156,9 +164,7 @@ def evidence_objects(scripts):
             continue
         if not isinstance(item, dict):
             continue
-        stack.extend(
-            v for k, v in item.items() if k not in CONTENT_FIELDS and isinstance(v, (dict, list))
-        )
+        stack.extend(v for k, v in item.items() if k not in omit and isinstance(v, (dict, list)))
         yield item
 
 

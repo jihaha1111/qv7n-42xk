@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 
+from .access_evidence import SECONDARY_FIELDS
 from .detail_header import harmless, resolve, standalone, unsafe
 from .model import ORIGIN, target
 from .parse import PATTERNS, dict_or, display_values
@@ -162,7 +163,7 @@ def script_position(scripts, code):
             return "nested"
         enclosing = embedded or (item.get("code") not in (None, code) and "user" in item)
         for name, value in reversed(item.items()):
-            if isinstance(value, (list, dict)):
+            if name not in SECONDARY_FIELDS and isinstance(value, (list, dict)):
                 stack.append(
                     (value, enclosing or name in ("quoted_post", "reposted_post", "reply_to_post"))
                 )

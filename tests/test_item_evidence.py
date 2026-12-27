@@ -447,3 +447,15 @@ def test_split_notice_heading_and_ordinary_nested_div():
     text = text.replace("<div>This", "<div hidden>This")
     calls, rows = run([V, P], [text])
     assert calls == [KEY] and rows[0]["status"] == "uncertain"
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("name", ["suggestions", "caption", "quoted_post"])
+def test_embedded_evidence_never_confirms_a_recipient_hold_or_mutes_a_warning(job, name):
+    for markup in (blocked("account_private", job), public(job)):
+        front, content = markup.split("<script>")
+        page = front + script({name: json.loads(content.removesuffix("</script>"))})
+        calls, rows = run([job, U], [page, public(U)])
+        assert len(calls) == len(rows) == 1
+        assert rows[0]["status"] in {"uncertain", "limited"}
+        assert not {"itemReason", "captionSignal", "posts", "views"} & rows[0].keys()

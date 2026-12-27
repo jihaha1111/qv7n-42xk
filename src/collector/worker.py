@@ -8,9 +8,11 @@ import time
 from dataclasses import dataclass
 
 from .access_evidence import (
+    EMBEDDED_FIELDS,
     FAILURE_FIELDS,
     LOGIN_TITLES,
     REDIRECT_FIELDS,
+    SECONDARY_FIELDS,
     error_signal,
     evidence_objects,
     failed,
@@ -384,11 +386,7 @@ def thread_groups(scripts):
             if "thread_items" in node:
                 yield node
             else:
-                stack.extend(
-                    v
-                    for k, v in reversed(node.items())
-                    if k not in ("quoted_post", "reposted_post", "reply_to_post")
-                )
+                stack.extend(v for k, v in reversed(node.items()) if k not in EMBEDDED_FIELDS)
 
 
 def only_replies(doc, owner, groups, now):
@@ -526,18 +524,26 @@ def roots(doc, owner, now):
 
 
 def detail(doc, owner, code, expected, now, *, source=None):
-    matches = [p for p in objects(doc.scripts) if p.get("code") == code]
     if not doc.locations:
         raise Unverified("location_mismatch")
-    if not matches:
+    direct = [
+        p for p in evidence_objects(doc.scripts, omit=SECONDARY_FIELDS) if p.get("code") == code
+    ]
+    if not direct:
         raise Unverified("target_missing")
+    # Content is not a record. Suggestions can contradict identity or
+    # measurements but must never provide a value missing on the target.
+    matches = [p for p in evidence_objects(doc.scripts) if p.get("code") == code]
     times = {verify_root(p, owner, now) for p in matches}
     if len(times) != 1 or (expected is not None and expected not in times):
         raise Unverified("time_mismatch")
     at = times.pop()
-    primary = primary_record(doc, code, matches)
+    primary = primary_record(doc, code, direct)
     result = dict(code=code, at=at)
     fields, disputed = readings(matches)
+    if len(matches) != len(direct):
+        own, _ = readings(direct)
+        fields = {k: v for k, v in fields.items() if own.get(k) == v}
     if primary:
         result.update({k: v for k, v in fields.items() if k != "views"})
     if disputed:
@@ -553,7 +559,11 @@ def detail(doc, owner, code, expected, now, *, source=None):
     approved = dict(result, status="ok", views=m["views"], approx=m["approx"], viewReason=basis)
     withheld = dict(result, status="missing", viewReason="conflicting")
     if basis == "matched_id":
-        if not primary or linked_dispute(doc, (owner, code), m["views"]):
+        if (
+            not primary
+            or fields.get("views") != m["views"]
+            or linked_dispute(doc, (owner, code), m["views"])
+        ):
             return withheld
         if header_dispute(source, doc, (owner, code), expected, m["views"]):
             return withheld

@@ -189,3 +189,61 @@ def test_independent_failure_envelopes(job, first, error, expected):
 )
 def test_ordinary_metadata_without_a_failed_response(job, metadata):
     assert [r["status"] for r in run(job, page(job) + script(metadata))] == ["ok", "ok"]
+
+
+CONTAINERS = (
+    "caption",
+    "text",
+    "body",
+    "description",
+    "biography",
+    "suggestions",
+    "recommended_posts",
+    "related_posts",
+    "suggested_users",
+    "recommendations",
+)
+
+
+def wrap(job, record, key):
+    grouped = record if job == V else dict(thread_items=[dict(post=record)])
+    return script({key: [grouped]})
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("key", CONTAINERS)
+def test_secondary_record_alone_is_not_a_verified_target(job, key):
+    markup = page(job).split("<script", 1)[0] + wrap(job, ROOT, key)
+    (row,) = run(job, markup)
+    assert row["status"] == "uncertain"
+    assert not {"posts", "views", "likes", "itemReason"} & row.keys()
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("key", CONTAINERS)
+@pytest.mark.parametrize("before", [True, False])
+def test_secondary_copy_cannot_supply_a_metric_or_create_an_original(job, key, before):
+    target = dict(ROOT)
+    target.pop("public_view_count")
+    real = page(job, target)
+    extra = wrap(job, dict(ROOT, like_count=1), key)
+    current, other = run(job, extra + real if before else real + extra)
+    assert other["status"] == "ok"
+    if job == V:
+        assert current["status"] == "missing"
+        record = current
+    else:
+        assert current["status"] == "ok"
+        (record,) = current["posts"]
+    assert not {"views", "approx", "likes"} & record.keys()
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("key", CONTAINERS)
+def test_other_author_in_a_secondary_container_does_not_block_a_verified_target(job, key):
+    other = dict(ROOT, user=dict(username="another"), code="Another", public_view_count=77)
+    row, following = run(job, wrap(job, other, key) + page(job))
+    assert row["status"] == following["status"] == "ok"
+    if job == P:
+        (row,) = row["posts"]
+    assert row["views"] == 0 and row["code"] == CODE
