@@ -100,6 +100,17 @@ def failed(status):
     return isinstance(status, str) and status.strip().lower() in ("error", "fail", "failed")
 
 
+def _failure_codes(obj):
+    if not isinstance(obj, dict):
+        return set()
+    return {
+        code
+        for key in FAILURE_FIELDS
+        if isinstance(name := obj.get(key), str)
+        and (code := ERROR_SIGNALS.get(name.strip().lower()))
+    }
+
+
 def error_signal(scripts):
     """Only classify exact codes in a failed root or one of its direct responses."""
     signals = set()
@@ -107,16 +118,23 @@ def error_signal(scripts):
         for item in script if isinstance(script, list) else (script,):
             if not isinstance(item, dict):
                 continue
-            if failed(item.get("status")) and (
-                len(item) == 1 or any(k in item for k in (*FAILURE_FIELDS, "errors"))
-            ):
-                found = set()
-                for key in FAILURE_FIELDS:
-                    name = item.get(key)
-                    if isinstance(name, str) and (
-                        reason := ERROR_SIGNALS.get(name.strip().lower())
-                    ):
-                        found.add(reason)
+            failure = failed(item.get("status"))
+            errors = item.get("errors")
+            grouped = (
+                errors is not None
+                and errors != []
+                and (failure or "data" in item or item.keys() <= {"errors", "extensions", "status"})
+            )
+            if failure or grouped:
+                # A numeric field in the page is not a transport status. Only
+                # fixed machine codes from the response itself classify a gate.
+                found = _failure_codes(item) | _failure_codes(item.get("error"))
+                if grouped:
+                    if not isinstance(errors, list) or ("status" in item and not failure):
+                        found.add("access_ambiguous")
+                    else:
+                        for error in errors:
+                            found.update(_failure_codes(error) or {"access_ambiguous"})
                 signals.update(found or {"access_ambiguous"})
             elif item.keys() <= {"status", *REDIRECT_FIELDS} and any(
                 isinstance(item.get(k), str) and gate_route(item[k]) for k in REDIRECT_FIELDS

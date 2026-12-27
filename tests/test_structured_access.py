@@ -132,3 +132,60 @@ def test_page_error_preempts_single_account_hold(job):
     assert [r["itemReason"] for r in held] == ["account_private", "account_held"]
     (r,) = run(job, sample + script(dict(status="fail", message="challenge_required")))
     assert r["status"] == "limited" and r["stopReason"] == "page_auth"
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (dict(status="error", data=None), "access_ambiguous"),
+        (dict(status="failed", code=403), "access_ambiguous"),
+        (dict(status="fail", redirect="/challenge/", extra=True), "access_ambiguous"),
+        (dict(status="fail", error=dict(message="checkpoint_required")), "page_auth"),
+        (dict(data=None, errors=[dict(message="login_required")]), "page_login"),
+        (dict(errors=[dict(message="login_required")]), "page_login"),
+        (dict(errors=[dict(message="unknown")], extensions={}), "access_ambiguous"),
+        (dict(data=None, errors=[dict(error_type="rate_limited")]), "page_limit"),
+        (dict(data={}, errors=[dict(message="unknown")]), "access_ambiguous"),
+        (dict(data={}, errors="invalid"), "access_ambiguous"),
+        (dict(data=None, errors=[None]), "access_ambiguous"),
+        (
+            dict(
+                data=None,
+                errors=[dict(message="login_required"), dict(error_type="challenge_required")],
+            ),
+            "access_ambiguous",
+        ),
+        (
+            dict(data=None, errors=[dict(message="login_required"), dict(message="unknown")]),
+            "access_ambiguous",
+        ),
+        (dict(data=None, errors=[dict(message="login_required")], status="ok"), "access_ambiguous"),
+        ('{"data":null,"errors":[{"message":"login_required"}],"errors":[]}', "conflicting_data"),
+    ],
+)
+def test_independent_failure_envelopes(job, first, error, expected):
+    html, extra = page(job), script(error)
+    (row,) = run(job, extra + html if first else html + extra)
+    assert row["httpStatus"] == 200 and row["retryAfter"] == "absent"
+    assert row["status"] == ("limited" if expected.startswith("page_") else "uncertain")
+    assert row.get("stopDetail", row.get("stopReason")) == expected
+    assert not {"posts", "views", "approx", "itemReason", "viewReason"} & row.keys()
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        dict(data={}, errors=[]),
+        dict(data={}, errors=None, status="ok"),
+        dict(data={}, message="login_required"),
+        dict(caption=dict(status="fail", error="login_required")),
+        dict(translations=dict(data=None, errors=[dict(message="login_required")])),
+        dict(error=dict(message="login_required")),
+        dict(errors=["login_required"], language="test"),
+    ],
+)
+def test_ordinary_metadata_without_a_failed_response(job, metadata):
+    assert [r["status"] for r in run(job, page(job) + script(metadata))] == ["ok", "ok"]

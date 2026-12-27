@@ -174,6 +174,8 @@ def script_record(pairs):
                 # A local count dispute cannot overwrite a verified identity.
                 # integer() rejects this sentinel. It never leaves the worker.
                 value = object()
+            elif key == "errors" and any(k == "data" for k, _ in pairs):
+                raise Unverified("conflicting_data")
             elif key in ("status", "errors", *FAILURE_FIELDS, *REDIRECT_FIELDS) and any(
                 k == "status" and failed(v) for k, v in pairs
             ):
