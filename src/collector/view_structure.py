@@ -1,7 +1,4 @@
-"""Bounded, in-memory diagnostics for one already verified detail response.
-
-Return only a closed vocabulary. No inference here can change a measurement.
-"""
+"""Bounded structure checks for an already verified detail response."""
 
 from __future__ import annotations
 
@@ -10,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 
+from .detail_header import harmless, resolve
 from .model import ORIGIN, target
 from .parse import PATTERNS, dict_or, display_values
 
@@ -69,6 +67,7 @@ class Layout(HTMLParser):
         self.parents = []
         self.stack = [Element("document", {}, None, 0, len(words))]
         self.ids = {}
+        self.styles = []
         self.ambiguous = False
         self.feed(source)
         self.close()
@@ -108,6 +107,8 @@ class Layout(HTMLParser):
         self.ambiguous = True
 
     def handle_data(self, data):
+        if self.stack[-1].tag == "style":
+            self.styles.append(data)
         text = data.strip()
         if not text or any(n.tag in IGNORE for n in self.stack):
             return
@@ -175,7 +176,7 @@ def location(layout, expected, start):
     posts = []
     before = False
     for node in layout.elements:
-        if node.card() and (node.start < start or node.end <= start):
+        if node.card() and (node.start < start or node.end <= start) and not harmless(node):
             before = True
         href = node.attrs.get("href")
         if node.tag != "a" or not href:
@@ -291,7 +292,7 @@ def bound(layout, expected, at, start, end):
 
 
 def classify(source, doc, expected, at):
-    """Extra signal for an unbound mixed label, never an alternate reader."""
+    """Return a diagnostic or a separately corroborated detail header value."""
     try:
         text = " ".join(doc.text)
         found = None
@@ -300,10 +301,10 @@ def classify(source, doc, expected, at):
                 if not display_values(match.group()):
                     continue
                 if found is not None:
-                    return "duplicate"
+                    return "duplicate", None
                 found = match
         if found is None:
-            return "invalid"
+            return "invalid", None
         stop = found.start() + len(found.group().rstrip())
         layout = Layout(source, doc.text)
         offset = 0
@@ -317,18 +318,22 @@ def classify(source, doc, expected, at):
                 break
             offset += len(word) + 1
         if start is None or end is None:
-            return "invalid"
+            return "invalid", None
         if any(n.excluded() for p in layout.parents[start:end] for n in p.lineage()):
-            return "excluded"
+            return "excluded", None
         form = "single" if end == start + 1 else "split"
         if found.start() != first or stop != offset + len(doc.text[end - 1]):
             form = "inline"
         area = region(layout, start, form)
         order = location(layout, expected, start)
         position = script_position(doc.scripts, expected[1])
+        if area == "heading" and form == "single" and position != "nested":
+            value = resolve(layout, doc, expected, at, start, end)
+            if value is not None:
+                return None, value
         if area == "heading" and order == "first" and position == "root" and not doc.bad_links:
             if bound(layout, expected, at, start, end):
-                return "bound"
-        return f"{area}_{order}_{position}_{form}"
+                return "bound", None
+        return f"{area}_{order}_{position}_{form}", None
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
-        return "invalid"
+        return "invalid", None

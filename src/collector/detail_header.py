@@ -1,0 +1,291 @@
+"""Conservative second pass for one verified but unbound detail-page label."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+
+from .model import ORIGIN, target
+from .parse import PATTERNS, dict_or, display_values, objects
+
+UNSAFE = re.compile(
+    r"(?:^|[\s_-])(?:ad|ads|advertisement|promoted|sponsored|suggested|recommendations?|"
+    r"hidden|sr-only|invisible|offscreen|광고|추천)(?:$|[\s_-])",
+    re.I,
+)
+CONTAINERS = {"div", "span", "bdi", "section", "header"}
+TITLES = {"thread", "스레드"}
+CSS_HIDE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?\s*(?:!important)?\s*(?:;|$)|content-visibility\s*:\s*hidden)",
+    re.I,
+)
+
+
+def clean(text):
+    return " ".join(text.split())
+
+
+def unsafe(node):
+    a = node.attrs
+    return (
+        node.excluded()
+        or CSS_HIDE.search(a.get("style") or "")
+        or node.tag in {"button", "details", "summary", "iframe", "object", "del"}
+        or a.get("role") in {"button", "dialog", "tooltip", "alert", "tab", "menuitem"}
+        or (a.get("role") == "link" and node.tag != "a")
+        or any(k in a for k in ("data-ad", "data-sponsored", "data-ad-id", "popover"))
+        or any(UNSAFE.search(a.get(k) or "") for k in ("class", "id", "aria-label", "data-testid"))
+    )
+
+
+def inside(node, ancestor):
+    return ancestor in node.lineage()
+
+
+def common(left, right):
+    lineage = set(left.lineage())
+    return next(n for n in right.lineage() if n in lineage)
+
+
+def hidden_rule(layout, elements):
+    # Veto explicit hiding rules touching the evidence. Do not fetch stylesheets.
+    names = set()
+    for item in set(elements):
+        for n in item.lineage():
+            names.add(n.tag)
+            if n.attrs.get("id"):
+                names.add("#" + n.attrs["id"])
+            names.update("." + c for c in (n.attrs.get("class") or "").split())
+    for style in layout.styles:
+        for rule in style.split("}"):
+            selector, _, declarations = rule.rpartition("{")
+            if not CSS_HIDE.search(declarations):
+                continue
+            if not selector or "*" in selector or "[" in selector:
+                return True
+            if names.intersection(re.findall(r"[.#]?[\w-]+", selector)):
+                return True
+    return False
+
+
+def caption(doc, code):
+    bodies = set()
+    others = set()
+    for post in objects(doc.scripts):
+        text = dict_or(post.get("caption")).get("text")
+        text = clean(text) if isinstance(text, str) else ""
+        if post.get("code") != code:
+            if text:
+                others.add(text)
+            continue
+        info = dict_or(post.get("text_post_app_info"))
+        if (
+            (info.get("is_reply") is not False and post.get("is_reply") is not False)
+            or post.get("is_ad")
+            or post.get("is_sponsored")
+            or info.get("is_sponsored")
+            or not text
+            or display_values(text)
+        ):
+            return None
+        bodies.add(text)
+    if len(bodies) != 1:
+        return None
+    text = bodies.pop()
+    if text in others or text.casefold() in TITLES:
+        return None
+    return text
+
+
+def header(layout, start, end):
+    # The lowest common ancestor must contain ONLY the page heading and
+    # a separate metric. Siblings in a feed or adjacent text do not suffice.
+    word, count = layout.parents[start - 1], layout.parents[start]
+    group = common(word, count)
+    if (
+        group.tag not in CONTAINERS
+        or group.start != start - 1
+        or group.end != end
+        or group is word
+        or group is count
+        or group.heading()
+    ):
+        return None
+    titles = [
+        n
+        for n in layout.elements
+        if n.heading() and n.end == n.start + 1 and layout.words[n.start].casefold() in TITLES
+    ]
+    if len(titles) != 1 or not inside(word, titles[0]) or inside(count, titles[0]):
+        return None
+    if titles[0].tag not in {"h1", "h2"} and titles[0].attrs.get("role") != "heading":
+        return None
+    if titles[0].attrs.get("aria-level") not in (None, "1", "2"):
+        return None
+    if any(n.heading() and n is not titles[0] and n.start <= group.end for n in layout.elements):
+        return None
+    if any(n.card() or unsafe(n) or n.tag in {"a", "p", "pre", "code"} for n in group.lineage()):
+        return None
+    for n in layout.elements:
+        if not inside(n, group):
+            continue
+        if (
+            unsafe(n)
+            or n.card()
+            or (n is not titles[0] and n.tag not in CONTAINERS)
+            or (n is not group and n.start < start < n.end)
+        ):
+            return None
+    return group
+
+
+def link_key(node):
+    href = node.attrs.get("href") or ""
+    try:
+        return target(ORIGIN + href if href.startswith("/") else href)
+    except ValueError:
+        return None
+
+
+def primary(layout, expected, at, end):
+    links = []
+    for node in layout.elements:
+        if node.tag != "a":
+            continue
+        key = link_key(node)
+        if key and key[1]:
+            links.append((node, key))
+    if not links or links[0][1] != expected or sum(k == expected for _, k in links) != 1:
+        return None
+    link = links[0][0]
+    if link.start < end or any(unsafe(n) for n in link.lineage()):
+        return None
+    stamps = [n for n in layout.elements if n.tag == "time"]
+    if (
+        not stamps
+        or not inside(stamps[0], link)
+        or any(unsafe(n) for n in stamps[0].lineage())
+        or (stamps[0].start, stamps[0].end) != (link.start, link.end)
+    ):
+        return None
+    stamp = datetime.fromisoformat(stamps[0].attrs.get("datetime") or "")
+    if not stamp.tzinfo or stamp.timestamp() * 1000 != at:
+        return None
+    return link, stamps[0]
+
+
+def body_verified(layout, expected, identity, main, group, text):
+    # One complete DOM caption, not a prefix, a substring or a metadata title.
+    link, stamp = identity
+    owners = []
+    bodies = []
+    for n in layout.elements:
+        if n.tag == "a" and link_key(n) == (expected[0], None):
+            name = "".join(layout.words[n.start : n.end]).strip().lower().removeprefix("@")
+            if name == expected[0] and group.end <= n.start and n.end <= link.start:
+                owners.append(n)
+        if (
+            n.tag in {"span", "div", "p", "bdi"}
+            and n.end > n.start
+            and n.end - n.start <= len(text)
+            and layout.words[n.start].strip()
+            and text.startswith(clean(layout.words[n.start]))
+            and clean(" ".join(layout.words[n.start : n.end])) == text
+        ):
+            bodies.append(n)
+    if len(owners) != 1 or len({(n.start, n.end) for n in bodies}) != 1:
+        return False
+    owner, body = owners[0], bodies[-1]
+    if clean(" ".join(layout.words[owner.end : link.start])) not in {"", "·", "•"}:
+        return False
+    if body.start != link.end or any(unsafe(n) or n.tag == "a" for n in body.lineage()):
+        return False
+    if any(unsafe(n) for n in owner.lineage()):
+        return False
+    if hidden_rule(
+        layout,
+        [
+            owner,
+            body,
+            link,
+            stamp,
+            layout.parents[group.start],
+            layout.parents[group.end - 1],
+            *layout.parents[body.start : body.end],
+        ],
+    ):
+        return False
+    article = next((n for n in link.lineage() if n.card()), None)
+    if article is None:
+        article = common(common(owner, link), body)
+        if article.tag != "div":
+            return False
+    elif article.tag != "article" and article.attrs.get("role") != "article":
+        return False
+    if (
+        article is main
+        or not inside(article, main)
+        or article.start != group.end
+        or owner.start != article.start
+        or not inside(owner, article)
+        or not inside(body, article)
+    ):
+        return False
+    if any(n.card() for n in article.parent.lineage()):
+        return False
+    for n in layout.elements:
+        if n.card() and n is not article and n.end <= article.start and not harmless(n):
+            return False
+        if not inside(n, article) or n is article:
+            continue
+        if inside(n, body) and unsafe(n):
+            return False
+        if n is not link and inside(n, link) and unsafe(n):
+            return False
+        if n.card() or (n.tag == "time" and n is not stamp):
+            return False
+        if n.tag == "a" and n is not link:
+            key = link_key(n)
+            if key and key != (expected[0], None):
+                return False
+    return True
+
+
+def harmless(node):
+    # Empty navigation slots are not a timeline. A real permalink still vetoes
+    # acceptance in primary(), even if its anchor contains no visible text.
+    return (node.tag == "li" or node.attrs.get("role") == "listitem") and any(
+        n.tag == "nav" or n.attrs.get("role") == "navigation" for n in node.lineage()
+    )
+
+
+def resolve(layout, doc, expected, at, start, end):
+    if layout.ambiguous or doc.bad_links or doc.active_link is not None:
+        return None
+    if not doc.meta.get("canonical") or not doc.meta.get("og:url"):
+        return None
+    if any(target(doc.meta[k]) != expected for k in ("canonical", "og:url")):
+        return None
+    if len(doc.locations) != 2:
+        return None
+    mains = [n for n in layout.elements if n.tag == "main" or n.attrs.get("role") == "main"]
+    if len(mains) != 1 or any(unsafe(n) or n.card() for n in mains[0].lineage()):
+        return None
+    group = header(layout, start, end)
+    if not group or not inside(group, mains[0]) or group.start != mains[0].start:
+        return None
+    value = layout.words[start]
+    if not any(p.fullmatch(value) for p in PATTERNS):
+        return None
+    counts = display_values(value)
+    if len(counts) != 1 or any(display_values(t) for t in doc.labels):
+        return None
+    text = caption(doc, expected[1])
+    identity = primary(layout, expected, at, end)
+    if (
+        not text
+        or not identity
+        or not body_verified(layout, expected, identity, mains[0], group, text)
+    ):
+        return None
+    return counts.pop()
