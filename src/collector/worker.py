@@ -10,6 +10,7 @@ import time
 from .browser import status_of
 from .model import CODE, ORIGIN, handle, integer, target, url
 from .parse import PATTERNS, Document, dict_or, display_values, metrics, objects, relation, values
+from .view_structure import classify
 
 MAX_ITEMS = 40
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -249,7 +250,10 @@ def parse(source, owner, code, expected, now):
         raise Unverified
     if code is None:
         return roots(doc, owner, now)
-    return detail(doc, owner, code, expected, now)
+    row = detail(doc, owner, code, expected, now)
+    if row.get("viewReason") == "mixed_label_unbound":
+        row["viewStructure"] = classify(source, doc, (owner, code), row["at"])
+    return row
 
 
 def valid_job(job):

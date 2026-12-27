@@ -104,6 +104,7 @@ def test_ready(ctx, event, capsys):
     p, v = data["results"]
     assert p["status"] == v["status"] == "ok" and v["views"] == 123
     assert "viewReason" not in p and v["viewReason"] == "matched_id"
+    assert "viewStructure" not in p and "viewStructure" not in v
     assert v["code"] == p["posts"][0]["code"] and v["at"] == p["posts"][0]["at"]
     assert capsys.readouterr() == ("", "")
 
@@ -116,6 +117,7 @@ def test_private_reason_no_extra_read(ctx, capsys):
     assert [item[0] for item in ctx.calls] == ["POST", "GET", "POST"]
     (row,) = ctx.calls[-1][-1]["results"]
     assert row["status"] == "missing" and row["viewReason"] == "mixed_label_unbound"
+    assert row["viewStructure"] == "plain_none_unknown_single"
     assert "views" not in row and "approx" not in row
     assert capsys.readouterr() == ("", "")
 
