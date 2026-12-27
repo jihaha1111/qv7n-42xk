@@ -96,6 +96,14 @@ class PreSendTransient(Exception):
     """No target request was sent. The scheduler owns any later check."""
 
 
+class SlotExpired(Exception):
+    """Only a scheduled reader, before a GET, may omit one elapsed view slot."""
+
+    def __init__(self, checked_at):
+        super().__init__()
+        self.checked_at = checked_at
+
+
 class Unverified(ValueError):
     """Never return data from an unverified document."""
 
@@ -595,7 +603,7 @@ def encode(data):
     )
 
 
-def run(request, *, reader, clock=time.time):
+def run(request, *, reader, clock=time.time, scheduled=False):
     if not isinstance(request, dict) or set(request) != {"v", "jobs"}:
         raise ValueError
     jobs = request["jobs"]
@@ -625,7 +633,7 @@ def run(request, *, reader, clock=time.time):
         received_at = None
         owner, code = job["user"], job.get("code")
         row = dict(id=job["id"], user=owner, status="error")
-        if valid_job(job):
+        if valid_job(job) and (not scheduled or code is None or {"at", "slot"} <= job.keys()):
             if code is not None:
                 row["code"] = code
                 if "at" in job:
@@ -638,7 +646,8 @@ def run(request, *, reader, clock=time.time):
                 stage = "transport"
                 http = None
                 try:
-                    source = reader(url(owner, code))
+                    link = url(owner, code)
+                    source = reader(link, job) if scheduled else reader(link)
                     # Measure when the response was available, before any HTML
                     # and attribution work. Never replace a late observation
                     # with the scheduled timestamp.
@@ -660,6 +669,11 @@ def run(request, *, reader, clock=time.time):
                         held.add(owner)
                 except Expired:
                     raise
+                except SlotExpired as exc:
+                    if not scheduled or not code or stage != "transport":
+                        raise
+                    received_at = exc.checked_at
+                    row["itemReason"] = "slot_expired"
                 except PreSendTransient:
                     row["itemReason"] = "pre_send_transient"
                 except Limited as exc:

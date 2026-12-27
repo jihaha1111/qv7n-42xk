@@ -16,6 +16,12 @@ BASE = Path(__file__).parent / "fixtures"
 PAGES = json.loads((BASE / "worker.json").read_text())
 JOBS = json.loads((BASE / "jobs.json").read_text())
 START = recent.START + 12345
+# Align the archived sample with the test runner's clock, without mutating
+# fixtures used by the standalone, unscheduled reader.
+detail = JOBS["jobs"][1]
+sample_second = detail["at"] // 1000
+detail["at"] = START // 1000 * 1000 - detail["slot"] * 3_600_000
+PAGES = {k: v.replace(str(sample_second), str(detail["at"] // 1000)) for k, v in PAGES.items()}
 READY = dict(state="ready", batch="one", until=START + 60000, **JOBS)
 META = dict(run="123", sha="f" * 40)
 
@@ -52,6 +58,8 @@ def ctx(monkeypatch):
         def connect(self):
             if getattr(state, "expire", False):
                 state.t = recent.END
+            if self.host != "example.invalid" and getattr(state, "handshakes", []):
+                state.t += state.handshakes.pop(0)
             if self.host != "example.invalid" and getattr(state, "connect_errors", []):
                 if failure := state.connect_errors.pop(0):
                     raise failure
@@ -66,6 +74,8 @@ def ctx(monkeypatch):
         def getresponse(self):
             if not state.responses:
                 pytest.fail("extra request")
+            if self.host != "example.invalid" and getattr(state, "read_times", []):
+                state.t += state.read_times.pop(0)
             data = state.responses.pop(0)
             if isinstance(data, Exception):
                 raise data
@@ -445,3 +455,112 @@ def test_job_scope():
     assert "cancel-in-progress: false" in data and "contents: read" in data
     assert "persist-credentials: false" in data and "upload-artifact" not in data
     assert "github.actor == github.repository_owner" in data and "github.run_attempt == 1" in data
+
+
+@pytest.mark.parametrize("slot", [6, 12, 24, 36])
+@pytest.mark.parametrize("handshake", [0, 400])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_only_unsent_expired_slot_skipped(ctx, slot, handshake, offset, capsys):
+    v = dict(JOBS["jobs"][1], slot=slot)
+    deadline = v["at"] + slot * 3_600_000 + 1_200_000
+    ctx.t = deadline - handshake + offset
+    ctx.handshakes = [handshake]
+    ctx.read_times = [2000]
+    ctx.responses = [dict(READY, until=ctx.t + 60_000, jobs=[v])]
+    if offset <= 0:
+        ctx.responses.append(list(PAGES.values())[1].encode())
+    ctx.responses.append(dict(state="accepted"))
+    assert recent.main() == 0 and not ctx.responses
+    (row,) = ctx.calls[-1][-1]["results"]
+    if offset > 0:
+        assert [c[0] for c in ctx.calls] == ["POST", "POST"]
+        assert ctx.handshakes == ([] if handshake else [0])
+        assert row == dict(
+            status="error",
+            itemReason="slot_expired",
+            id=v["id"],
+            user=v["user"],
+            at=v["at"],
+            code=v["code"],
+            observedAt=deadline + offset,
+        )
+    else:
+        assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+        assert row["status"] == "ok" and row["views"] == 123
+        assert row["observedAt"] == deadline + offset + 2000
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("failure", [(429, headers("1")), b"Login required", TimeoutError()])
+@pytest.mark.parametrize("skip", [False, True])
+def test_deadline_cannot_hide_a_sent_request_or_a_stop(ctx, failure, skip):
+    p, v = JOBS["jobs"]
+    ctx.t = v["at"] + v["slot"] * 3_600_000 + 1_200_000 + int(skip)
+    ctx.read_times = [2000]
+    ctx.responses = [
+        dict(READY, until=ctx.t + 60_000, jobs=[v, p, dict(p, id="after", user="after")]),
+        failure,
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0
+    rows = ctx.calls[-1][-1]["results"]
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    assert len(rows) == 1 + int(skip)
+    if skip:
+        assert rows[0]["itemReason"] == "slot_expired"
+    stop = rows[-1]
+    assert stop["getAttempts"] == 1
+    assert stop["id"] == (p if skip else v)["id"]
+    assert stop["status"] == ("uncertain" if isinstance(failure, Exception) else "limited")
+    assert "itemReason" not in stop
+
+
+@pytest.mark.parametrize("field", ["slot", "at"])
+def test_missing_schedule_metadata_cannot_start_a_target_get(ctx, field):
+    v = JOBS["jobs"][1].copy()
+    del v[field]
+    ctx.responses = [dict(READY, jobs=[v]), dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "POST"]
+    (r,) = ctx.calls[-1][-1]["results"]
+    assert r["status"] == "error" and "itemReason" not in r
+
+
+def test_before_slot_or_after_lease_never_start(ctx):
+    p, v = JOBS["jobs"]
+    early = dict(v, at=v["at"] + 1000)
+    ctx.responses = [dict(READY, jobs=[early, p]), dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "POST"]
+    (r,) = ctx.calls[-1][-1]["results"]
+    assert r["status"] == "uncertain" and r["stopDetail"] == "time_mismatch"
+    assert r["getAttempts"] == 0 and "itemReason" not in r
+
+
+def test_lease_expiration_precedes_slot_expiration(ctx):
+    v = JOBS["jobs"][1]
+    ctx.t = v["at"] + v["slot"] * 3_600_000 + 1_200_000
+    ctx.handshakes = [1]
+    ctx.responses = [dict(READY, jobs=[v], until=ctx.t + 1)]
+    assert recent.main() == 1
+    assert [c[0] for c in ctx.calls] == ["POST"]
+
+
+def test_account_hold_precedes_slot_expiration(ctx):
+    p, v = JOBS["jobs"]
+    ctx.t = v["at"] + v["slot"] * 3_600_000 + 1_200_000
+    ctx.read_times = [5]
+    link = next(iter(PAGES))
+    page = (
+        f'<link rel="canonical" href="{link}"><meta property="og:url" content="{link}">'
+        "<h1>This profile is private</h1><script>"
+        + json.dumps(dict(user=dict(username=p["user"], is_private=True)))
+        + "</script>"
+    )
+    ctx.responses = [dict(READY, until=ctx.t + 60_000), page.encode(), dict(state="accepted")]
+    assert recent.main() == 0
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    assert [r.get("itemReason") for r in ctx.calls[-1][-1]["results"]] == [
+        "account_private",
+        "account_held",
+    ]

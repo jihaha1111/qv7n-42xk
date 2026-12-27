@@ -21,6 +21,7 @@ from .model import target, url
 START = 1798329600000  # 2026-12-27 00:00 UTC
 END = 1798588800000  # 2026-12-30 00:00 UTC, exclusive
 CRON = "4-54/10 * 27-29 12 *"
+SLOT_GRACE = 20 * 60_000
 
 
 def check(condition):
@@ -32,10 +33,15 @@ def now():
     return time.time_ns() // 1_000_000
 
 
-def remaining(until):
+def checked_now(until):
     t = now()
     if not START <= t < min(until, END):
         raise worker.Expired
+    return t
+
+
+def remaining(until):
+    t = checked_now(until)
     return min(15, (min(until, END) - t) / 1000)
 
 
@@ -207,15 +213,32 @@ def exchange(send, read):
 
     attempts = 0
 
-    def count_get():
-        nonlocal attempts
-        attempts += 1
+    def reader(link, job):
+        def check_slot():
+            t = checked_now(until)
+            if job["kind"] == "views":
+                due = job["at"] + job["slot"] * 3_600_000
+                if t < due:
+                    raise worker.Unverified("time_mismatch")
+                if t > due + SLOT_GRACE:
+                    raise worker.SlotExpired(t)
 
-    def reader(link):
-        remaining(until)
+        def count_get():
+            nonlocal attempts
+            # A slow handshake can cross the boundary. Never classify the
+            # response as skipped once the GET has started.
+            check_slot()
+            attempts += 1
+
+        check_slot()
         return read(link, until, on_attempt=count_get)
 
-    result = worker.run({"v": reply["v"], "jobs": reply["jobs"]}, reader=reader)
+    result = worker.run(
+        {"v": reply["v"], "jobs": reply["jobs"]},
+        reader=reader,
+        clock=lambda: now() / 1000,
+        scheduled=True,
+    )
     rows = result["results"]
     if rows and rows[-1]["status"] in ("limited", "uncertain"):
         rows[-1]["getAttempts"] = attempts
