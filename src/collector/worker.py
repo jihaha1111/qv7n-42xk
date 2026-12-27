@@ -622,6 +622,7 @@ def run(request, *, reader, clock=time.time):
     seen = set()
     held = set()
     for job in jobs:
+        received_at = None
         owner, code = job["user"], job.get("code")
         row = dict(id=job["id"], user=owner, status="error")
         if valid_job(job):
@@ -638,6 +639,10 @@ def run(request, *, reader, clock=time.time):
                 http = None
                 try:
                     source = reader(url(owner, code))
+                    # Measure when the response was available, before any HTML
+                    # and attribution work. Never replace a late observation
+                    # with the scheduled timestamp.
+                    received_at = int(clock() * 1000)
                     if isinstance(source, Received):
                         http, source = source.http, source.source
                     stage = "unverified"
@@ -647,7 +652,7 @@ def run(request, *, reader, clock=time.time):
                             owner,
                             code,
                             job.get("at"),
-                            int(clock() * 1000),
+                            received_at,
                             http=http if http is not None else 200,
                         )
                     )
@@ -678,7 +683,7 @@ def run(request, *, reader, clock=time.time):
                     and 100 <= http <= 599
                 ):
                     row["httpStatus"] = http
-        row["observedAt"] = int(clock() * 1000)
+        row["observedAt"] = received_at if received_at is not None else int(clock() * 1000)
         size += len(encode(row)) + 1
         # Leave room for one final halt row so prior results survive a full pipe.
         if size > MAX_RESPONSE - 8192 and row["status"] not in ("limited", "uncertain"):

@@ -431,3 +431,52 @@ def test_unknown_diagnostics_preserve_stop(error):
     (row,) = execute([V, P], error)
     assert row["status"] == "limited" and "sensitive" not in json.dumps(row)
     assert not set(row) & {"stopReason", "retryAfter", "retrySeconds"}
+
+
+@pytest.mark.parametrize("job", [P, V])
+@pytest.mark.parametrize("age_offset", [-1, 0, 1, 1200])
+@pytest.mark.parametrize("delay_ms", [1, 500, 5000])
+def test_observation_is_response_time_before_parsing(monkeypatch, job, age_offset, delay_ms):
+    deadline = NOW + 20 * 60_000
+    arrival = deadline + age_offset
+    clock_ms = arrival - 200
+    original = worker.parse
+
+    def read(_):
+        nonlocal clock_ms
+        clock_ms = arrival
+        return html(dict(ROOT, view_count=0), detail=job == V)
+
+    def slow_parse(*args, **kwargs):
+        nonlocal clock_ms
+        clock_ms += delay_ms
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "parse", slow_parse)
+    (r,) = worker.run(dict(v=1, jobs=[job]), reader=read, clock=lambda: clock_ms / 1000)["results"]
+    assert r["observedAt"] == arrival and clock_ms == arrival + delay_ms
+    assert r["status"] == "ok" and (r if job == V else r["posts"][0])["views"] == 0
+
+
+def test_parse_and_transport_time_of_one_job_do_not_leak_into_another(monkeypatch):
+    clock_ms = NOW
+    original = worker.parse
+
+    def read(link):
+        nonlocal clock_ms
+        clock_ms += 100
+        if link.endswith(KEY):
+            raise TimeoutError
+        return html(ROOT)
+
+    def slow_parse(*args, **kwargs):
+        nonlocal clock_ms
+        clock_ms += 2000
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "parse", slow_parse)
+    first, second = worker.run(dict(v=1, jobs=[P, V]), reader=read, clock=lambda: clock_ms / 1000)[
+        "results"
+    ]
+    assert first["observedAt"] == NOW + 100 and second["observedAt"] == NOW + 2200
+    assert first["status"] == "ok" and second["stopReason"] == "transport"
