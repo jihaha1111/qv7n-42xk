@@ -14,7 +14,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 from urllib.parse import unquote, urlsplit
 
 from . import worker
-from .direct import read_html
+from .direct import MAX_BYTES, read_html
 from .model import target, url
 
 START = 1798329600000  # 2026-12-27 00:00 UTC
@@ -88,6 +88,17 @@ def wait_hint(headers):
     return "invalid", None
 
 
+def valid_framing(headers):
+    """Check the response boundary before trusting a bounded read."""
+    lengths = headers.get_all("Content-Length", [])
+    transfer = headers.get_all("Transfer-Encoding", [])
+    if transfer:
+        return not lengths and len(transfer) == 1 and transfer[0].strip().lower() == "chunked"
+    return not lengths or (
+        len(lengths) == 1 and re.fullmatch(r"[0-9]{1,20}", lengths[0].strip()) is not None
+    )
+
+
 def fetch(link, until, *, on_attempt=None):
     parts = urlsplit(link)
     check(link == url(*target(link)))
@@ -131,10 +142,21 @@ def fetch(link, until, *, on_attempt=None):
             raise worker.OtherRedirect(http=r.status)
         if r.status not in (200, 404, 410):
             raise worker.OtherResponse(http=r.status)
+        if not valid_framing(r.headers) or (getattr(r, "length", None) or 0) > MAX_BYTES:
+            raise worker.Unverified("html_invalid", http=r.status)
         try:
             html = read_html(r)
         except (OSError, http.client.HTTPException):
             raise worker.IncompleteRead(http=r.status) from None
+        # HTTPResponse.read(limit) can return a valid-looking prefix without
+        # raising IncompleteRead, even when Content-Length promises more.
+        if (
+            getattr(r, "length", None) not in (None, 0)
+            and r.headers.get_content_type() == "text/html"
+            and (r.getheader("Content-Encoding") or "identity").strip().lower()
+            in ("gzip", "identity")
+        ):
+            raise worker.IncompleteRead(http=r.status)
         if not html or "\ufffd" in html:
             if r.status != 200:
                 raise worker.OtherResponse(http=r.status)
@@ -164,8 +186,9 @@ def post(endpoint, token, message, until):
         )
         response = conn.getresponse()
         check(response.status == 200 and not response.headers.get_all("Retry-After", []))
+        check(valid_framing(response.headers))
         raw = response.read(worker.MAX_LINE + 1)
-        check(len(raw) <= worker.MAX_LINE)
+        check(len(raw) <= worker.MAX_LINE and getattr(response, "length", None) in (None, 0))
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=worker.unique_fields)
     check(isinstance(data, dict))
     return data
