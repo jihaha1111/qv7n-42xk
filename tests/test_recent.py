@@ -104,9 +104,9 @@ def test_no_work(ctx, state, capsys):
     assert capsys.readouterr() == ("", "")
 
 
-@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+@pytest.mark.parametrize("event", ["workflow_dispatch"])
 def test_ready(ctx, event, capsys):
-    ctx.env.update(GITHUB_EVENT_NAME=event, SCHEDULE=recent.CRON)
+    ctx.env.update(GITHUB_EVENT_NAME=event)
     ctx.responses = [READY, *(html.encode() for html in PAGES.values()), dict(state="accepted")]
     assert recent.main() == 0
     assert [item[0] for item in ctx.calls] == ["POST", "GET", "GET", "POST"]
@@ -166,6 +166,7 @@ def test_private_reason_no_extra_read(ctx, capsys):
         {"GITHUB_RUN_ATTEMPT": "2"},
         {"GITHUB_EVENT_NAME": "push"},
         {"GITHUB_EVENT_NAME": "schedule", "SCHEDULE": "*"},
+        {"GITHUB_EVENT_NAME": "schedule", "SCHEDULE": "4-54/10 * 27-29 12 *"},
         {"GITHUB_REPOSITORY_ID": "0"},
         {"GITHUB_WORKFLOW_REF": "other"},
         {"RUNNER_OS": "macOS"},
@@ -450,7 +451,7 @@ def test_count_after_mixed_pre_send_and_account_hold(ctx):
 
 def test_job_scope():
     data = (BASE.parents[1] / ".github/workflows/recent.yml").read_text()
-    assert recent.CRON in data and "workflow_dispatch:" in data
+    assert "schedule:" not in data and "workflow_dispatch:" in data
     assert str(recent.START // 1000) in data and str(recent.END // 1000) in data
     assert "cancel-in-progress: false" in data and "contents: read" in data
     assert "persist-credentials: false" in data and "upload-artifact" not in data

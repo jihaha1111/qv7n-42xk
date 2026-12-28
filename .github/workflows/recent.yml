@@ -1,8 +1,6 @@
 name: Recent
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '4-54/10 * 27-29 12 *'
 
 permissions:
   contents: read
@@ -26,7 +24,7 @@ jobs:
           CONFIGURED: ${{ secrets.RECENT_URL != '' && secrets.RECENT_TOKEN != '' && 'yes' || 'no' }}
         run: |
           now=$(date -u +%s)
-          if [[ "$CONFIGURED" == yes ]] && (( now >= 1798329600 && now < 1798588800 )); then
+          if [[ "$CONFIGURED" == yes ]] && (( now >= 1798329600 && now < 1798642800 )); then
             echo "active=yes" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.window.outputs.active == 'yes'
@@ -36,7 +34,6 @@ jobs:
       - if: steps.window.outputs.active == 'yes'
         env:
           HOST_CLASS: ${{ runner.environment }}
-          SCHEDULE: ${{ github.event.schedule }}
           RECENT_URL: ${{ secrets.RECENT_URL }}
           RECENT_TOKEN: ${{ secrets.RECENT_TOKEN }}
         working-directory: src

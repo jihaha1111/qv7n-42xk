@@ -19,8 +19,7 @@ from .direct import MAX_BYTES, read_html
 from .model import target, url
 
 START = 1798329600000  # 2026-12-27 00:00 UTC
-END = 1798588800000  # 2026-12-30 00:00 UTC, exclusive
-CRON = "4-54/10 * 27-29 12 *"
+END = 1798642800000  # 2026-12-30 15:00 UTC, exclusive
 SLOT_GRACE = 20 * 60_000
 
 
@@ -60,7 +59,7 @@ def hosted():
     check(env["GITHUB_ACTOR"] == env["GITHUB_REPOSITORY_OWNER"] == repo.split("/")[0])
     check(env["GITHUB_WORKFLOW_REF"] == repo + "/.github/workflows/recent.yml@refs/heads/main")
     event = env["GITHUB_EVENT_NAME"]
-    check(event == "workflow_dispatch" or (event == "schedule" and env["SCHEDULE"] == CRON))
+    check(event == "workflow_dispatch")
     check(re.fullmatch(r"[1-9][0-9]*", env["GITHUB_RUN_ID"]))
     check(re.fullmatch(r"[0-9a-f]{40}", env["GITHUB_SHA"]))
     remaining(END)
