@@ -565,3 +565,141 @@ def test_account_hold_precedes_slot_expiration(ctx):
         "account_private",
         "account_held",
     ]
+
+
+@pytest.mark.parametrize("kind", ["profile", "views"])
+@pytest.mark.parametrize(
+    "locations,expected",
+    [
+        ([], "absent"),
+        (["{path}", "{path}"], "multiple"),
+        (["{path}", "/sensitive"], "multiple"),
+        ([""], "malformed"),
+        (["\t \t"], "malformed"),
+        (["/sensitive\r\n more"], "malformed"),
+        (["//"], "malformed"),
+        (["///@sample05"], "malformed"),
+        (["https:/{path}"], "malformed"),
+        (["https://["], "malformed"),
+        (["https://www.threads.com:99999{path}"], "malformed"),
+        (["https://sensitive@www.threads.com{path}"], "malformed"),
+        (["https://www.threads.com@sensitive.invalid{path}"], "malformed"),
+        (["https://www.threads.com\\@sensitive.invalid{path}"], "malformed"),
+        (["{path},/sensitive"], "malformed"),
+        (["{path}#%GG"], "malformed"),
+        (["{path}?" + "s" * 4096], "malformed"),
+        (["https://www.threads.com.sensitive.invalid{path}"], "external"),
+        (["//sensitive.invalid{path}"], "external"),
+        (["{path}"], "same_target"),
+        (["https://www.threads.net{path}/"], "same_target"),
+        (["https://threads.com{path}"], "same_target"),
+        (["//threads.net{path}"], "same_target"),
+        ([" \thttps://WWW.THREADS.COM{path}/ \t"], "same_target"),
+        (["/@sensitive"], "other_target"),
+        (["/@sensitive/post/Example05"], "other_target"),
+        (["/@sample05/post/example05"], "other_target"),
+        (["/sensitive"], "other_route"),
+        (["{path}?next=sensitive"], "other_route"),
+        (["{path}#sensitive"], "other_route"),
+        (["https://www.threads.com:443{path}"], "other_route"),
+        (["http://www.threads.com{path}"], "other_route"),
+        (["/%40sample05"], "other_route"),
+        (["/@sample05/post/Example05/.."], "other_route"),
+        (["/@sample05/post/Example05/sub"], "other_route"),
+        (["/@sample05//"], "other_route"),
+        (["/@sample..05"], "other_route"),
+        (["?next={path}"], "other_route"),
+        (["./sensitive"], "other_route"),
+    ],
+)
+def test_redirect_halt(ctx, kind, locations, expected, capsys):
+    p, v = JOBS["jobs"]
+    job, after = (p, v) if kind == "profile" else (v, p)
+    path = "/@sample05" + ("/post/Example05" if kind == "views" else "")
+    h = headers()
+    for location in locations:
+        h["Location"] = location.replace("{path}", path)
+    ctx.responses = [dict(READY, jobs=[job, after]), (302, h), dict(state="accepted")]
+    assert recent.main() == 0 and not ctx.responses
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    assert ctx.calls[1][2] == path
+    (row,) = ctx.calls[-1][-1]["results"]
+    identity = {k: job[k] for k in ("id", "user", "code", "at") if k in job}
+    assert row == dict(
+        **identity,
+        status="uncertain",
+        stopReason="redirect_other",
+        redirectKind=expected,
+        retryAfter="absent",
+        getAttempts=1,
+        httpStatus=302,
+        observedAt=ctx.t,
+    )
+    assert "sensitive" not in json.dumps(ctx.calls)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("status", [300, 301, 302, 303, 304, 307, 308, 399])
+@pytest.mark.parametrize(
+    "locations,delay,why",
+    [
+        (["/@sample05", "/accounts/login"], None, "redirect_login"),
+        (["/challenge", "/@sample05"], None, "redirect_auth"),
+        (["/login", "/checkpoint", "/blocked"], "0", "redirect_limit"),
+        (["/@sample05"], "12", "retry_header"),
+        ([], "invalid", "retry_header"),
+    ],
+)
+def test_redirect_restrictions_win(ctx, status, locations, delay, why):
+    h = headers()
+    for location in locations:
+        h["Location"] = location
+    if delay is not None:
+        h["Retry-After"] = delay
+    ctx.responses = [READY, (status, h), dict(state="accepted")]
+    assert recent.main() == 0 and not ctx.responses
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["status"] == "limited" and row["stopReason"] == why
+    assert row["httpStatus"] == status and row["getAttempts"] == 1
+    assert "redirectKind" not in row and "itemReason" not in row
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+
+
+@pytest.mark.parametrize("http,kind", [(200, "other_route"), (302, "sensitive"), (302, [])])
+def test_invalid_redirect_diagnostic_omitted(ctx, http, kind):
+    def reader(link, job):
+        raise worker.OtherRedirect(http=http, kind=kind)
+
+    (row,) = worker.run(JOBS, reader=reader, scheduled=True)["results"]
+    assert row["status"] == "uncertain" and "redirectKind" not in row
+    assert "sensitive" not in json.dumps(row)
+
+
+@pytest.mark.parametrize("delay", [32 * 60_000, 37 * 60_000])
+@pytest.mark.parametrize("slot", [6, 12, 24, 36])
+def test_queue_delay_does_not_replay_expired_get(ctx, delay, slot):
+    profile, views = JOBS["jobs"]
+    views = dict(views, slot=slot)
+    ctx.t = views["at"] + slot * 3_600_000 + delay
+    ctx.responses = [
+        dict(READY, until=ctx.t + 60_000, jobs=[views, profile]),
+        (302, headers(location="/@sample05")),
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0 and not ctx.responses
+    skipped, halted = ctx.calls[-1][-1]["results"]
+    assert skipped["itemReason"] == "slot_expired" and "httpStatus" not in skipped
+    assert halted["status"] == "uncertain" and halted["getAttempts"] == 1
+    assert halted["redirectKind"] == "same_target"
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    assert ctx.calls[1][2] == "/@sample05"
+
+
+@pytest.mark.parametrize("ack", [TimeoutError(), (302, headers(location="/sensitive"))])
+def test_redirect_receipt_failure_never_resends(ctx, ack, capsys):
+    ctx.responses = [READY, (302, headers(location="/@sample05")), ack]
+    assert recent.main() == 1 and not ctx.responses
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["redirectKind"] == "same_target" and row["getAttempts"] == 1
+    assert capsys.readouterr() == ("", "")

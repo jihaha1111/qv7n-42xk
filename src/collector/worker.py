@@ -59,6 +59,9 @@ LIMIT_REASONS = frozenset(
     }
 )
 MAX_WAIT = 2_147_483_647
+REDIRECT_KINDS = frozenset(
+    {"absent", "multiple", "malformed", "external", "same_target", "other_target", "other_route"}
+)
 STOP_DETAILS = frozenset(
     {
         "html_invalid",
@@ -141,6 +144,10 @@ class OtherResponse(Unverified):
 
 class OtherRedirect(Unverified):
     reason = "redirect_other"
+
+    def __init__(self, *, http, kind=None):
+        super().__init__(http=http)
+        self.kind = kind if type(kind) is str and kind in REDIRECT_KINDS else None
 
 
 class Expired(Exception):
@@ -789,6 +796,14 @@ def run(request, *, reader, clock=time.time, scheduled=False):
                     row.update(status="uncertain", stopReason=exc.reason, retryAfter="absent")
                     if exc.reason == "unverified" and exc.detail:
                         row["stopDetail"] = exc.detail
+                    if (
+                        isinstance(exc, OtherRedirect)
+                        and exc.kind
+                        and type(http) is int
+                        and 300 <= http < 400
+                        and scheduled
+                    ):
+                        row["redirectKind"] = exc.kind
                 except Exception:
                     # Unknown access, malformed HTML and transport failures all halt the batch.
                     row.update(status="uncertain", stopReason=stage, retryAfter="absent")

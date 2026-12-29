@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from . import worker
 from .access_evidence import gate_route
 from .direct import MAX_BYTES, read_html
-from .model import target, url
+from .model import HOSTS, ORIGIN, target, url
 
 START = 1798329600000  # 2026-12-27 00:00 UTC
 END = 1798642800000  # 2026-12-30 15:00 UTC, exclusive
@@ -105,6 +105,60 @@ def valid_framing(headers):
     )
 
 
+def redirect_kind(locations, link):
+    """Classify a halted response. Never resolve an ambiguous reference or visit it."""
+    if not locations:
+        return "absent"
+    if len(locations) != 1:
+        return "multiple"
+    raw = locations[0]
+    if not isinstance(raw, str) or len(raw) > 4096:
+        return "malformed"
+    raw = raw.strip(" \t")
+    if (
+        not raw
+        or not re.fullmatch(r"[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+", raw)
+        or re.search(r"%(?![0-9a-fA-F]{2})", raw)
+        or raw.startswith("///")
+    ):
+        return "malformed"
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif raw.startswith("/"):
+        raw = ORIGIN + raw
+    try:
+        parts = urlsplit(raw)
+        if not parts.scheme and not parts.netloc:
+            return "other_route"
+        if (
+            parts.scheme not in ("https", "http")
+            or not parts.hostname
+            or parts.username is not None
+            or parts.netloc.endswith(":")
+            or parts.port == 0
+            or "%" in parts.netloc
+        ):
+            return "malformed"
+    except ValueError:
+        return "malformed"
+    if parts.hostname not in HOSTS:
+        return "external"
+    # Require a complete, explicit route. Query, fragment, port, dot segments
+    # and encoded path components cannot establish the identity of a resource.
+    if (
+        parts.scheme != "https"
+        or parts.port is not None
+        or "?" in raw
+        or "#" in raw
+        or not re.fullmatch(r"/@[a-zA-Z0-9_.]+(?:/post/[a-zA-Z0-9_-]+)?/?", parts.path)
+    ):
+        return "other_route"
+    try:
+        return "same_target" if target(raw) == target(link) else "other_target"
+    except ValueError:
+        return "other_route"
+
+
 def fetch(link, until, *, on_attempt=None):
     parts = urlsplit(link)
     check(link == url(*target(link)))
@@ -137,13 +191,15 @@ def fetch(link, until, *, on_attempt=None):
         if r.status in (401, 403, 429):
             raise worker.Limited(f"http_{r.status}", retry, seconds, http=r.status)
         if 300 <= r.status < 400:
-            location = r.getheader("Location") or ""
-            if reason := gate_route(location):
-                raise worker.Limited(reason, retry, seconds, http=r.status)
+            locations = r.headers.get_all("Location", [])
+            signals = {gate_route(v.strip(" \t")) for v in locations if isinstance(v, str)}
+            for reason in ("redirect_limit", "redirect_auth", "redirect_login"):
+                if reason in signals:
+                    raise worker.Limited(reason, retry, seconds, http=r.status)
+            if retry == "absent":
+                raise worker.OtherRedirect(http=r.status, kind=redirect_kind(locations, link))
         if retry != "absent":
             raise worker.Limited("retry_header", retry, seconds, http=r.status)
-        if 300 <= r.status < 400:
-            raise worker.OtherRedirect(http=r.status)
         if r.status not in (200, 404, 410):
             raise worker.OtherResponse(http=r.status)
         if not valid_framing(r.headers) or (getattr(r, "length", None) or 0) > MAX_BYTES:
