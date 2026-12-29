@@ -21,6 +21,7 @@ from .model import HOSTS, ORIGIN, target, url
 START = 1798329600000  # 2026-12-27 00:00 UTC
 END = 1798642800000  # 2026-12-30 15:00 UTC, exclusive
 SLOT_GRACE = 20 * 60_000
+PROOF_AGE = 6 * 3_600_000
 
 
 def check(condition):
@@ -159,6 +160,44 @@ def redirect_kind(locations, link):
         return "other_route"
 
 
+class AuthorProfileRedirect(worker.OtherRedirect):
+    """Uncertain unless the scheduler also attests to independent recent access."""
+
+    def __init__(self):
+        super().__init__(http=302, kind="other_target")
+
+
+def exact_author_profile(link, locations, headers):
+    if (
+        len(locations) != 1
+        or not isinstance(locations[0], str)
+        or headers.defects
+        or headers.get_all("Refresh")
+        or not valid_framing(headers)
+    ):
+        return False
+    owner, code = target(link)
+    if not code:
+        return False
+    profile = url(owner)
+    path = profile.removeprefix(ORIGIN)
+    return locations[0] in (profile, profile + "/", path, path + "/")
+
+
+def recent_access(proof, claimed, observed):
+    # The authenticated scheduler binds both observations to this author and
+    # experiment, excludes this post and rechecks them when receiving the row.
+    return (
+        type(proof) is dict
+        and proof.keys() == {"profileAt", "otherAt"}
+        and claimed <= observed
+        and all(
+            type(t) is int and max(START, observed - PROOF_AGE) <= t <= claimed
+            for t in proof.values()
+        )
+    )
+
+
 def fetch(link, until, *, on_attempt=None):
     parts = urlsplit(link)
     check(link == url(*target(link)))
@@ -192,11 +231,16 @@ def fetch(link, until, *, on_attempt=None):
             raise worker.Limited(f"http_{r.status}", retry, seconds, http=r.status)
         if 300 <= r.status < 400:
             locations = r.headers.get_all("Location", [])
-            signals = {gate_route(v.strip(" \t")) for v in locations if isinstance(v, str)}
+            routes = locations + r.headers.get_all("Refresh", [])
+            signals = {gate_route(v.strip(" \t")) for v in routes if isinstance(v, str)}
             for reason in ("redirect_limit", "redirect_auth", "redirect_login"):
                 if reason in signals:
                     raise worker.Limited(reason, retry, seconds, http=r.status)
+            if r.headers.get_all("WWW-Authenticate") or r.headers.get_all("Proxy-Authenticate"):
+                raise worker.Limited("redirect_auth", retry, seconds, http=r.status)
             if retry == "absent":
+                if r.status == 302 and exact_author_profile(link, locations, r.headers):
+                    raise AuthorProfileRedirect
                 raise worker.OtherRedirect(http=r.status, kind=redirect_kind(locations, link))
         if retry != "absent":
             raise worker.Limited("retry_header", retry, seconds, http=r.status)
@@ -264,11 +308,15 @@ def exchange(send, read):
     batch, until = reply["batch"], reply["until"]
     check(isinstance(batch, str) and 0 < len(batch) <= 512)
     check(type(until) is int and isinstance(reply["jobs"], list) and 1 <= len(reply["jobs"]) <= 20)
-    remaining(until)
+    claimed = checked_now(until)
 
     attempts = 0
+    isolated = False
 
     def reader(link, job):
+        nonlocal isolated
+        prior = attempts
+
         def check_slot():
             t = checked_now(until)
             if job["kind"] == "views":
@@ -286,7 +334,21 @@ def exchange(send, read):
             attempts += 1
 
         check_slot()
-        return read(link, until, on_attempt=count_get)
+        try:
+            return read(link, until, on_attempt=count_get)
+        except AuthorProfileRedirect:
+            observed = checked_now(until)
+            if (
+                job["kind"] == "views"
+                and not isolated
+                and attempts == prior + 1
+                and 0 <= observed - job["at"] - job["slot"] * 3_600_000 <= SLOT_GRACE
+                and recent_access(job.get("authorProof"), claimed, observed)
+            ):
+                # Repeated redirects are not independent single-post failures.
+                isolated = True
+                raise worker.PostRedirect(observed) from None
+            raise
 
     result = worker.run(
         {"v": reply["v"], "jobs": reply["jobs"]},

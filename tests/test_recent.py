@@ -703,3 +703,215 @@ def test_redirect_receipt_failure_never_resends(ctx, ack, capsys):
     (row,) = ctx.calls[-1][-1]["results"]
     assert row["redirectKind"] == "same_target" and row["getAttempts"] == 1
     assert capsys.readouterr() == ("", "")
+
+
+def proven(ctx, slot=6):
+    ctx.t = START // 1000 * 1000 + recent.PROOF_AGE + 1000
+    v = dict(JOBS["jobs"][1], at=ctx.t - slot * 3_600_000, slot=slot)
+    return dict(v, authorProof=dict(profileAt=ctx.t - 5000, otherAt=ctx.t - 6000))
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "/@sample05",
+        "/@sample05/",
+        "https://www.threads.com/@sample05",
+        "https://www.threads.com/@sample05/",
+    ],
+)
+@pytest.mark.parametrize("slot", [6, 12, 24, 36])
+def test_one_inaccessible_post_keeps_same_author_eligible(ctx, location, slot, capsys):
+    v = proven(ctx, slot)
+    p = JOBS["jobs"][0]
+    another = dict(v, id="different", code="OtherCode")
+    profile, detail = PAGES.values()
+    detail = detail.replace(v["code"], another["code"]).replace(
+        str(JOBS["jobs"][1]["at"] // 1000), str(v["at"] // 1000)
+    )
+    ctx.read_times = [10, 20, 30]
+    ctx.responses = [
+        dict(READY, jobs=[v, another, p], until=ctx.t + 60_000),
+        (302, headers(location=location)),
+        detail.encode(),
+        profile.encode(),
+        dict(state="accepted"),
+    ]
+    observed = ctx.t + 10
+    assert recent.main() == 0 and not ctx.responses
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "GET", "GET", "POST"]
+    assert [c[2] for c in ctx.calls[1:-1]] == [
+        "/@sample05/post/Example05",
+        "/@sample05/post/OtherCode",
+        "/@sample05",
+    ]
+    first, second, author = ctx.calls[-1][-1]["results"]
+    assert first == dict(
+        id=v["id"],
+        user=v["user"],
+        code=v["code"],
+        at=v["at"],
+        observedAt=observed,
+        status="error",
+        itemReason="post_unavailable",
+        httpStatus=302,
+        redirectKind="author_profile",
+    )
+    assert second["status"] == "ok" and second["views"] == 123 and author["status"] == "ok"
+    assert "authorProof" not in json.dumps(ctx.calls)
+    assert capsys.readouterr() == ("", "")
+
+
+def route_case(ctx, v, h, status=302, latency=0):
+    ctx.read_times = [latency]
+    ctx.responses = [
+        dict(READY, jobs=[v], until=ctx.t + 60_000),
+        (status, h),
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0 and not ctx.responses
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    assert (
+        not {"authorProof", "profileAt", "otherAt", "views", "approx", "likes", "posts"}
+        & row.keys()
+    )
+    assert "sensitive" not in json.dumps(ctx.calls)
+    if row["status"] in ("limited", "uncertain"):
+        assert row["getAttempts"] == 1 and "itemReason" not in row
+    return row
+
+
+@pytest.mark.parametrize("field", ["profileAt", "otherAt"])
+@pytest.mark.parametrize(
+    "age,latency,isolate",
+    [
+        (0, 1, True),
+        (recent.PROOF_AGE, 0, True),
+        (recent.PROOF_AGE, 1, False),
+        (recent.PROOF_AGE + 1, 0, False),
+        (-1, 10, False),
+    ],
+)
+def test_proof_checked_at_claim_and_response(ctx, field, age, latency, isolate):
+    v = proven(ctx)
+    v["authorProof"][field] = ctx.t - age
+    row = route_case(ctx, v, headers(location="/@sample05"), latency=latency)
+    assert row["status"] == ("error" if isolate else "uncertain")
+    assert row["redirectKind"] == ("author_profile" if isolate else "other_target")
+
+
+@pytest.mark.parametrize("field", ["profileAt", "otherAt"])
+@pytest.mark.parametrize(
+    "bad", [False, True, None, "sensitive", {}, [], 0, 2**63, "recent", float(START)]
+)
+def test_invalid_author_proof_keeps_halt(ctx, field, bad):
+    v = proven(ctx)
+    v["authorProof"][field] = bad
+    row = route_case(ctx, v, headers(location="/@sample05"))
+    assert row["status"] == "uncertain" and row["stopReason"] == "redirect_other"
+
+
+@pytest.mark.parametrize(
+    "proof",
+    [
+        None,
+        {},
+        [],
+        True,
+        "sensitive",
+        {"profileAt": START},
+        {"otherAt": START},
+        {"profileAt": START, "otherAt": START, "extra": 1},
+    ],
+)
+def test_incomplete_author_proof_keeps_halt(ctx, proof):
+    v = proven(ctx)
+    v["authorProof"] = proof
+    row = route_case(ctx, v, headers(location="/@sample05"))
+    assert row["status"] == "uncertain"
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "/@sample05/post/Example05",
+        "/@sample05/post/OtherCode",
+        "/@another",
+        "/@Sample05",
+        "/@sample05?value=sensitive",
+        "/@sample05#sensitive",
+        "/@sample05?",
+        "/%40sample05",
+        "/@sample05/..",
+        "//www.threads.com/@sample05",
+        "/@sample05//",
+        "/@sample05 ",
+        "https://threads.com/@sample05",
+        "http://www.threads.com/@sample05",
+        "https://www.threads.net/@sample05",
+        "https://sensitive@www.threads.com/@sample05",
+        "https://www.threads.com:443/@sample05",
+        "https://www.threads.com.sensitive.invalid/@sample05",
+        None,
+    ],
+)
+def test_noncanonical_redirect_never_proves_unavailable(ctx, destination):
+    row = route_case(ctx, proven(ctx), headers(location=destination))
+    assert row["status"] == "uncertain" and row["stopReason"] == "redirect_other"
+
+
+@pytest.mark.parametrize("status", [300, 301, 303, 304, 307, 308, 399, 401, 403, 429])
+def test_proof_cannot_override_other_http(ctx, status):
+    row = route_case(ctx, proven(ctx), headers(location="/@sample05"), status)
+    assert row["status"] == ("limited" if status >= 400 else "uncertain")
+
+
+@pytest.mark.parametrize(
+    "field,value,why",
+    [
+        ("Location", "/@sample05", "redirect_other"),
+        ("Location", "/login", "redirect_login"),
+        ("Location", "/challenge", "redirect_auth"),
+        ("Location", "/blocked", "redirect_limit"),
+        ("Retry-After", "0", "retry_header"),
+        ("Retry-After", "invalid", "retry_header"),
+        ("Refresh", "0; url=/login", "redirect_login"),
+        ("Refresh", "0; url=/other", "redirect_other"),
+        ("WWW-Authenticate", "sensitive", "redirect_auth"),
+        ("Proxy-Authenticate", "sensitive", "redirect_auth"),
+        ("Content-Length", "wrong", "redirect_other"),
+    ],
+)
+def test_conflicting_headers_keep_halt(ctx, field, value, why):
+    h = headers(location="/@sample05")
+    h[field] = value
+    row = route_case(ctx, proven(ctx), h)
+    assert row["stopReason"] == why and row["status"] == (
+        "uncertain" if why == "redirect_other" else "limited"
+    )
+
+
+@pytest.mark.parametrize("latency", [0, 1])
+def test_redirect_crossing_slot_deadline(ctx, latency):
+    v = proven(ctx)
+    ctx.t += recent.SLOT_GRACE
+    row = route_case(ctx, v, headers(location="/@sample05"), latency=latency)
+    assert row["status"] == ("uncertain" if latency else "error")
+
+
+@pytest.mark.parametrize("other", ["sample05", "another"])
+def test_second_author_redirect_is_ambiguous(ctx, other):
+    v = proven(ctx)
+    second = dict(v, id="two", code="Second", user=other)
+    ctx.responses = [
+        dict(READY, until=ctx.t + 60_000, jobs=[v, second, JOBS["jobs"][0]]),
+        (302, headers(location="/@sample05")),
+        (302, headers(location="/@" + other)),
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0 and not ctx.responses
+    x, y = ctx.calls[-1][-1]["results"]
+    assert x["itemReason"] == "post_unavailable"
+    assert y["status"] == "uncertain" and y["getAttempts"] == 2
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "GET", "POST"]

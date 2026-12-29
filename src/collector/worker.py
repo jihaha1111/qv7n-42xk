@@ -115,6 +115,14 @@ class PreSendTransient(Exception):
     """No target request was sent. The scheduler owns any later check."""
 
 
+class PostRedirect(Exception):
+    """One detail was unavailable despite independent proof of author access."""
+
+    def __init__(self, observed):
+        super().__init__()
+        self.observed = observed
+
+
 class SlotExpired(Exception):
     """Only a scheduled reader, before a GET, may omit one elapsed view slot."""
 
@@ -690,13 +698,16 @@ def parse(source, owner, code, expected, now, *, http=200):
     return result
 
 
-def valid_job(job):
+def valid_job(job, *, scheduled=False):
     try:
         if handle(job["user"]) != job["user"]:
             return False
         if job.get("kind") == "profile":
             return not job.keys() - {"id", "kind", "user"}
-        if job.get("kind") != "views" or job.keys() - {"id", "kind", "user", "code", "at", "slot"}:
+        allowed = {"id", "kind", "user", "code", "at", "slot"}
+        if scheduled:
+            allowed.add("authorProof")
+        if job.get("kind") != "views" or job.keys() - allowed:
             return False
         if "at" in job and (type(job["at"]) is not int or not 10**12 <= job["at"] < 10**13):
             return False
@@ -743,7 +754,9 @@ def run(request, *, reader, clock=time.time, scheduled=False):
         received_at = None
         owner, code = job["user"], job.get("code")
         row = dict(id=job["id"], user=owner, status="error")
-        if valid_job(job) and (not scheduled or code is None or {"at", "slot"} <= job.keys()):
+        if valid_job(job, scheduled=scheduled) and (
+            not scheduled or code is None or {"at", "slot"} <= job.keys()
+        ):
             if code is not None:
                 row["code"] = code
                 if "at" in job:
@@ -779,6 +792,12 @@ def run(request, *, reader, clock=time.time, scheduled=False):
                         held.add(owner)
                 except Expired:
                     raise
+                except PostRedirect as exc:
+                    if not scheduled or not code or stage != "transport":
+                        raise
+                    received_at = exc.observed
+                    http = 302
+                    row.update(itemReason="post_unavailable", redirectKind="author_profile")
                 except SlotExpired as exc:
                     if not scheduled or not code or stage != "transport":
                         raise
