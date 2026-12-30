@@ -24,7 +24,7 @@ jobs:
           CONFIGURED: ${{ secrets.RECENT_URL != '' && secrets.RECENT_TOKEN != '' && 'yes' || 'no' }}
         run: |
           now=$(date -u +%s)
-          if [[ "$CONFIGURED" == yes ]] && (( now >= 1798329600 && now < 1798642800 )); then
+          if [[ "$CONFIGURED" == yes ]] && (( now >= 1798329600 && now < 1799074800 )); then
             echo "active=yes" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.window.outputs.active == 'yes'

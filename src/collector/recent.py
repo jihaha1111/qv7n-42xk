@@ -20,7 +20,7 @@ from .direct import MAX_BYTES, read_html
 from .model import HOSTS, ORIGIN, target, url
 
 START = 1798329600000  # 2026-12-27 00:00 UTC
-END = 1798642800000  # 2026-12-30 15:00 UTC, exclusive
+END = 1799074800000  # 2027-01-04 15:00 UTC, exclusive. Server sets the shorter trial.
 SLOT_GRACE = 20 * 60_000
 PROOF_AGE = 6 * 3_600_000
 
@@ -72,6 +72,15 @@ def connect(parts, until):
     return http.client.HTTPSConnection(parts.hostname, port=parts.port, timeout=remaining(until))
 
 
+def http_second(value):
+    if not re.fullmatch(r"[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9:]{8} GMT", value):
+        raise ValueError
+    stamp = parsedate_to_datetime(value)
+    if format_datetime(stamp, usegmt=True) != value:
+        raise ValueError
+    return int(stamp.timestamp())
+
+
 def wait_hint(headers):
     """Summarize one delay or canonical HTTP date without keeping the header."""
     values = headers.get_all("Retry-After", [])
@@ -84,13 +93,19 @@ def wait_hint(headers):
         digits = value.lstrip("0") or "0"
         if len(digits) <= 10 and int(digits) <= worker.MAX_WAIT:
             return "seconds", int(digits)
-    elif re.fullmatch(r"[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9:]{8} GMT", value):
+    else:
         try:
-            stamp = parsedate_to_datetime(value)
-            if format_datetime(stamp, usegmt=True) == value:
-                delay = max(0, int(stamp.timestamp()) - now() // 1000)
-                if delay <= worker.MAX_WAIT:
-                    return "date", delay
+            target_time = http_second(value)
+            dates = headers.get_all("Date", [])
+            if len(dates) > 1:
+                return "invalid", None
+            # A runner ahead of the origin must not shorten its requested wait.
+            base = now() // 1000
+            if dates:
+                base = min(base, http_second(dates[0].strip(" \t")))
+            delay = max(0, target_time - base)
+            if delay <= worker.MAX_WAIT:
+                return "date", delay
         except (ValueError, TypeError, OverflowError, OSError):
             pass
     return "invalid", None
@@ -161,6 +176,22 @@ def redirect_kind(locations, link):
         return "other_route"
 
 
+def mixed_access(headers, *, redirect=False):
+    # Exclude the exact profile path from free-text matching. A username can
+    # contain words like "login". Other ambiguous hints veto both exceptions.
+    return any(
+        re.search(
+            r"auth|challenge|captcha|checkpoint|log[-_ ]?in|sign[-_ ]?in|mitigated|blocked|"
+            r"denied|suspended|consent|verif|two[-_ ]?factor|[2m]fa\b|password|forbidden|"
+            r"access[-_ ]?(?:restricted|required)|account[-_ ]?locked|[\r\n]",
+            k + " " + str(v),
+            re.I,
+        )
+        for k, v in headers.items()
+        if not (redirect and k.lower() == "location")
+    )
+
+
 def simple_rate_response(response):
     """Positive evidence only. Never visit another location or parse a site document."""
     h = response.headers
@@ -172,14 +203,7 @@ def simple_rate_response(response):
             h.get_all(k)
             for k in ("Location", "Refresh", "Transfer-Encoding", "Trailer", "Set-Cookie")
         )
-        or any(
-            re.search(
-                r"auth|challenge|captcha|checkpoint|log[-_ ]?in|sign[-_ ]?in|mitigated|blocked|denied|suspended|consent|verification",
-                k + " " + str(v),
-                re.I,
-            )
-            for k, v in h.items()
-        )
+        or mixed_access(h)
     ):
         return False
     # A missing boundary, duplicate length or unread trailer might hide
@@ -196,8 +220,11 @@ def simple_rate_response(response):
         length > 4096
         or encoding not in ("identity", "gzip")
         or not h.get_all("Content-Type")
-        or h.get_content_type() != "text/plain"
-        or h.get_content_charset("utf-8") not in ("utf-8", "us-ascii")
+        or not re.fullmatch(
+            r'(?:text/plain|application/json)(?:[ \t]*;[ \t]*charset=(?:utf-8|us-ascii|"utf-8"|"us-ascii"))?',
+            h["Content-Type"].strip(" \t"),
+            re.I | re.ASCII,
+        )
     ):
         return False
     body = response.read(length)
@@ -208,6 +235,17 @@ def simple_rate_response(response):
         body = decoder.decompress(body, 4097)
         if not decoder.eof or decoder.unused_data or len(body) > 4096:
             return False
+    if h.get_content_type() == "application/json":
+        # A single literal code only. No nested or duplicate keys, HTML,
+        # arbitrary messages or extra fields carrying a different instruction.
+        return (
+            re.fullmatch(
+                rb'[ \r\n\t]*\{[ \r\n\t]*"(?:error|message)"[ \r\n\t]*:[ \r\n\t]*'
+                rb'"rate_limit_exceeded"[ \r\n\t]*\}[ \r\n\t]*',
+                body,
+            )
+            is not None
+        )
     return body.strip().lower() in (
         b"too many requests",
         b"429 too many requests",
@@ -228,6 +266,13 @@ def exact_author_profile(link, locations, headers):
         or not isinstance(locations[0], str)
         or headers.defects
         or headers.get_all("Refresh")
+        or headers.get_all("Trailer")
+        or mixed_access(headers, redirect=True)
+        or any(
+            re.search(r"rate[-_ ]?limit|too[-_ ]?many[-_ ]?requests", k + " " + str(v), re.I)
+            for k, v in headers.items()
+            if k.lower() != "location"
+        )
         or not valid_framing(headers)
     ):
         return False
@@ -310,7 +355,11 @@ def fetch(link, until, *, on_attempt=None):
             if r.headers.get_all("WWW-Authenticate") or r.headers.get_all("Proxy-Authenticate"):
                 raise worker.Limited("redirect_auth", retry, seconds, http=r.status)
             if retry == "absent":
-                if r.status == 302 and exact_author_profile(link, locations, r.headers):
+                if (
+                    r.status == 302
+                    and getattr(r, "reason", "").lower() in ("", "found", "moved temporarily")
+                    and exact_author_profile(link, locations, r.headers)
+                ):
                     raise AuthorProfileRedirect
                 raise worker.OtherRedirect(http=r.status, kind=redirect_kind(locations, link))
         if retry != "absent":

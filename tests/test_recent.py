@@ -1069,3 +1069,135 @@ def test_other_stops_and_incomplete_429_are_not_eligible(ctx, index, case):
     assert "retryEligible" not in row
     if row["httpStatus"] == 429:
         assert row["stopReason"] == "http_429" and row["status"] == "limited"
+
+
+def test_trial_ceiling(ctx):
+    data = (BASE.parents[1] / ".github/workflows/recent.yml").read_text()
+    assert recent.END == 1799074800000
+    assert formatdate(recent.END // 1000, usegmt=True) == "Mon, 04 Jan 2027 15:00:00 GMT"
+    assert "now >= 1798329600 && now < 1799074800" in data
+    ctx.t = recent.END - 1
+    ctx.responses = [dict(state="closed")]
+    assert recent.main() == 0 and len(ctx.calls) == 1
+    ctx.t += 1
+    with pytest.raises(recent.worker.Expired):
+        recent.hosted()
+
+
+@pytest.mark.parametrize("deadline", [1798642800000, recent.END])
+def test_claim_cannot_outlive_shorter_deadline(ctx, deadline):
+    ctx.t = deadline - 1
+    ctx.handshakes = [1]
+    ctx.responses = [dict(READY, until=deadline if deadline < recent.END else deadline + 60_000)]
+    assert recent.main() == 1 and [c[0] for c in ctx.calls] == ["POST"]
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("delta,wait", [(-120, 210), (0, 90), (120, 90), (-360, 450)])
+def test_wait_for_both_clocks(ctx, index, delta, wait):
+    date = formatdate(START // 1000 + delta, usegmt=True)
+    retry = formatdate(START // 1000 + 90, usegmt=True)
+    row = stop_row(ctx, rate_reply(["Date: " + date, "Retry-After: " + retry]), index)
+    assert (row["retryAfter"], row["retrySeconds"], row["retryEligible"]) == ("date", wait, True)
+
+
+@pytest.mark.parametrize("dates", [["invalid"], ["", ""], [formatdate(0, usegmt=True)] * 2])
+def test_invalid_reference_time(ctx, dates):
+    hint = "Retry-After: " + formatdate(START // 1000 + 90, usegmt=True)
+    row = stop_row(ctx, rate_reply([hint, *("Date: " + d for d in dates)]), 1)
+    assert row["retryAfter"] == "invalid" and not {"retryEligible", "retrySeconds"} & row.keys()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("key", ["message", "error"])
+@pytest.mark.parametrize("encoding", ["gzip", "identity"])
+def test_only_single_rate_code(ctx, index, key, encoding):
+    body = json.dumps({key: "rate_limit_exceeded"}).encode() + b"\r\n"
+    fields = [
+        'Content-Type: application/json; charset="UTF-8"',
+        "Content-Encoding: " + encoding,
+        "Retry-After: 181",
+    ]
+    reply = rate_reply(fields, gzip.compress(body) if encoding == "gzip" else body)
+    row = stop_row(ctx, reply, index)
+    assert row["retryEligible"] and row["retrySeconds"] == 181 and row["stopReason"] == "http_429"
+    assert "rate_limit_exceeded" not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"error":"rate_limit_exceeded","message":"login_required"}',
+        b'{"error":"challenge_required","error":"rate_limit_exceeded"}',
+        b'{"message":"rate_limit_exceeded","message":"rate_limit_exceeded"}',
+        b'{"status":"fail","error":"rate_limit_exceeded"}',
+        b'{"data":{"message":"rate_limit_exceeded"}}',
+        b'{"message":"rate_limit_exceeded"}\x00',
+        b'{"error":"rate_limit_exceeded"}{}',
+        b'{"error":"rate_limit_exceeded"}\nAccess denied',
+        b'{"message":"rate_limit_exceeded "}',
+        b'{"message":"feedback_required"}',
+        b'{"message":"rate_limit_exceeded"',
+        b"429 Too Many Requests",
+    ],
+)
+def test_reject_uncertain_json(ctx, body):
+    row = stop_row(ctx, rate_reply(["Content-Type: application/json"], body), 1)
+    assert "retryEligible" not in row
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "CF-Mitigated: challenge",
+        "X-Step: verify",
+        "X-Step: two_factor",
+        "X-State: MFA",
+        "X-Captcha: yes",
+        "X-State: password required",
+        "X-State: forbidden",
+        "X-Step: account locked",
+        "X-Step: access_restricted",
+        "Trailer: Retry-After",
+    ],
+)
+@pytest.mark.parametrize("status", [429, 302])
+def test_contradiction_blocks_both_exceptions(ctx, extra, status):
+    if status == 429:
+        first = stop_row(ctx, rate_reply([extra]), 1)
+        assert "retryEligible" not in first
+        return
+    job = proven(ctx)
+    fields = ["Location: /@sample05", extra]
+    ctx.responses = [
+        dict(READY, until=ctx.t + 60000, jobs=[job, READY["jobs"][0]]),
+        rate_reply(fields, status=302, reason="Found"),
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0 and [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["status"] == "uncertain" and row["getAttempts"] == 1
+    assert not {"itemReason", "views", "retryEligible"} & row.keys()
+
+
+@pytest.mark.parametrize(
+    "reason,extra",
+    [
+        ("Access denied", []),
+        ("Found", ["X-Status: rate_limit_exceeded"]),
+        ("Found", ["X-Status: Too Many Requests"]),
+        ("Login required", []),
+        ("Found", ["X-Status: suspended"]),
+    ],
+)
+def test_author_evidence_does_not_clear_ambiguous_status(ctx, reason, extra):
+    job = proven(ctx)
+    ctx.responses = [
+        dict(READY, until=ctx.t + 60000, jobs=[job, READY["jobs"][0]]),
+        rate_reply(["Location: /@sample05", *extra], status=302, reason=reason),
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0 and [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["status"] == "uncertain" and row["stopReason"] == "redirect_other"
+    assert row["getAttempts"] == 1 and "itemReason" not in row
