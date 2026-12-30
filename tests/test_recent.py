@@ -1,5 +1,8 @@
 """Offline runner, clock, TLS transport and service doubles."""
 
+import gzip
+import http.client
+import io
 import json
 import socket
 import ssl
@@ -77,6 +80,8 @@ def ctx(monkeypatch):
             if self.host != "example.invalid" and getattr(state, "read_times", []):
                 state.t += state.read_times.pop(0)
             data = state.responses.pop(0)
+            if isinstance(data, http.client.HTTPResponse):
+                return data
             if isinstance(data, Exception):
                 raise data
             status, data = data if isinstance(data, tuple) else (200, data)
@@ -915,3 +920,152 @@ def test_second_author_redirect_is_ambiguous(ctx, other):
     assert x["itemReason"] == "post_unavailable"
     assert y["status"] == "uncertain" and y["getAttempts"] == 2
     assert [c[0] for c in ctx.calls] == ["POST", "GET", "GET", "POST"]
+
+
+def rate_reply(fields=(), body=b"", *, status=429, reason="Too Many Requests", frame=True):
+    head = [f"HTTP/1.1 {status} {reason}", *fields]
+    if frame:
+        head.append(f"Content-Length: {len(body)}")
+    raw = ("\r\n".join(head) + "\r\n\r\n").encode() + body
+    r = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *args: io.BytesIO(raw)))
+    r.begin()
+    return r
+
+
+def stop_row(ctx, reply, index):
+    job = READY["jobs"][index]
+    ctx.responses = [
+        dict(READY, jobs=[job, READY["jobs"][1 - index]]),
+        reply,
+        dict(state="accepted"),
+    ]
+    assert recent.main() == 0 and not ctx.responses
+    assert [c[0] for c in ctx.calls] == ["POST", "GET", "POST"]
+    (row,) = ctx.calls[-1][-1]["results"]
+    assert row["id"] == job["id"] and row["status"] in {"limited", "uncertain"}
+    assert row["getAttempts"] == 1 and row["httpStatus"] == reply.status
+    assert not row.keys() & {"views", "posts", "itemReason", "likes"}
+    assert "sensitive" not in json.dumps(ctx.calls)
+    return row
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    "hint,mode,seconds",
+    [
+        (None, "absent", None),
+        ("0", "seconds", 0),
+        ("00091", "seconds", 91),
+        ("2147483647", "seconds", 2147483647),
+        (formatdate(START // 1000 + 120, usegmt=True), "date", 120),
+        (formatdate(START // 1000 - 10, usegmt=True), "date", 0),
+    ],
+)
+@pytest.mark.parametrize(
+    "fields,body",
+    [
+        ([], b""),
+        (["Content-Type: text/plain"], b"Too Many Requests\n"),
+        (
+            ["Content-Type: text/plain; charset=UTF-8", "Content-Encoding: gzip"],
+            gzip.compress(b"429 Too Many Requests"),
+        ),
+    ],
+)
+def test_plain_429_reports_only_a_hint_and_stops(
+    ctx, index, hint, mode, seconds, fields, body, capsys
+):
+    hs = fields + ([] if hint is None else ["Retry-After: " + hint])
+    row = stop_row(ctx, rate_reply(hs, body), index)
+    job = READY["jobs"][index]
+    expected = {k: job[k] for k in ("id", "user", "code", "at") if k in job}
+    expected.update(
+        status="limited",
+        stopReason="http_429",
+        httpStatus=429,
+        observedAt=START,
+        getAttempts=1,
+        retryEligible=True,
+        retryAfter=mode,
+    )
+    if seconds is not None:
+        expected["retrySeconds"] = seconds
+    assert row == expected
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ["WWW-Authenticate: sensitive"],
+        ["Proxy-Authenticate: sensitive"],
+        ["X-Challenge: required"],
+        ["X-Reason: login_required"],
+        ["Set-Cookie: sensitive"],
+        ["Location: /checkpoint"],
+        ["Location: /other"],
+        ["Refresh: 0;url=/login"],
+        ["Content-Encoding: unknown"],
+        ["Retry-After: invalid"],
+        ["Retry-After: 1", "Retry-After: 1"],
+        ["Retry-After: 2147483648"],
+        ["Content-Length: 0"],
+        ["Content-Length: 8"],
+        ["Transfer-Encoding: chunked"],
+        ["Trailer: Retry-After"],
+        ["CF-Mitigated: challenge"],
+        ["X-Status: Access denied"],
+        ["X-Response: authentication required"],
+        ["X-Response: Sign in"],
+        ["X-Captcha: 1"],
+    ],
+)
+def test_conflicting_or_ambiguous_headers_keep_terminal_stop(ctx, index, fields):
+    row = stop_row(ctx, rate_reply(fields), index)
+    assert row["stopReason"] == "http_429" and "retryEligible" not in row
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    "case",
+    [
+        dict(frame=False),
+        dict(
+            frame=False,
+            fields=["Content-Length: 40", "Content-Type: text/plain"],
+            body=b"Too Many Requests",
+        ),
+        dict(reason="Login required"),
+        dict(body=b"Too Many Requests"),
+        dict(fields=["Content-Type: text/plain"], body=b"Too Many Requests\nLogin required"),
+        dict(fields=["Content-Type: text/html"], body=b'<input type="password">'),
+        dict(fields=["Content-Type: application/json"], body=b'{"message":"challenge_required"}'),
+        dict(fields=["Content-Type: text/plain"], body=b"access denied"),
+        dict(fields=["Content-Type: text/plain"], body=b"sensitive"),
+        dict(fields=["Content-Type: text/plain"], body=b" " * 5000 + b"Too Many Requests"),
+        dict(fields=["Content-Type: text/plain", "Content-Encoding: gzip"], body=b"broken"),
+        dict(
+            fields=["Content-Type: text/plain", "Content-Encoding: gzip"],
+            body=gzip.compress(b" " * 10000 + b"Too Many Requests"),
+        ),
+        dict(
+            fields=["Content-Type: text/plain", "Content-Encoding: gzip"],
+            body=gzip.compress(b"Too Many Requests") + gzip.compress(b"login required"),
+        ),
+        dict(
+            fields=["Content-Type: text/plain", "Content-Encoding: gzip"],
+            body=gzip.compress(b"Too Many Requests")[:-1],
+        ),
+        dict(status=401),
+        dict(status=403),
+        dict(status=503, fields=["Retry-After: 1"]),
+        dict(status=302, fields=["Location: /login"]),
+        dict(status=200, fields=["Retry-After: 60"]),
+    ],
+)
+def test_other_stops_and_incomplete_429_are_not_eligible(ctx, index, case):
+    row = stop_row(ctx, rate_reply(**case), index)
+    assert "retryEligible" not in row
+    if row["httpStatus"] == 429:
+        assert row["stopReason"] == "http_429" and row["status"] == "limited"

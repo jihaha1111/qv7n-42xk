@@ -9,6 +9,7 @@ import re
 import socket
 import sys
 import time
+import zlib
 from contextlib import closing
 from email.utils import format_datetime, parsedate_to_datetime
 from urllib.parse import urlsplit
@@ -160,6 +161,60 @@ def redirect_kind(locations, link):
         return "other_route"
 
 
+def simple_rate_response(response):
+    """Positive evidence only. Never visit another location or parse a site document."""
+    h = response.headers
+    if (
+        h.defects
+        or not valid_framing(h)
+        or response.reason.lower() not in ("", "too many requests")
+        or any(
+            h.get_all(k)
+            for k in ("Location", "Refresh", "Transfer-Encoding", "Trailer", "Set-Cookie")
+        )
+        or any(
+            re.search(
+                r"auth|challenge|captcha|checkpoint|log[-_ ]?in|sign[-_ ]?in|mitigated|blocked|denied|suspended|consent|verification",
+                k + " " + str(v),
+                re.I,
+            )
+            for k, v in h.items()
+        )
+    ):
+        return False
+    # A missing boundary, duplicate length or unread trailer might hide
+    # additional instructions. Bound compressed and decoded bytes separately.
+    lengths = h.get_all("Content-Length", [])
+    encodings = h.get_all("Content-Encoding", ["identity"])
+    if len(lengths) != 1 or len(encodings) != 1 or len(h.get_all("Content-Type", [])) > 1:
+        return False
+    length = int(lengths[0])
+    encoding = encodings[0].strip().lower()
+    if not length:
+        return encoding == "identity"
+    if (
+        length > 4096
+        or encoding not in ("identity", "gzip")
+        or not h.get_all("Content-Type")
+        or h.get_content_type() != "text/plain"
+        or h.get_content_charset("utf-8") not in ("utf-8", "us-ascii")
+    ):
+        return False
+    body = response.read(length)
+    if len(body) != length:
+        return False
+    if encoding == "gzip":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        body = decoder.decompress(body, 4097)
+        if not decoder.eof or decoder.unused_data or len(body) > 4096:
+            return False
+    return body.strip().lower() in (
+        b"too many requests",
+        b"429 too many requests",
+        b"rate limit exceeded",
+    )
+
+
 class AuthorProfileRedirect(worker.OtherRedirect):
     """Uncertain unless the scheduler also attests to independent recent access."""
 
@@ -228,7 +283,23 @@ def fetch(link, until, *, on_attempt=None):
         r = conn.getresponse()
         retry, seconds = wait_hint(r.headers)
         if r.status in (401, 403, 429):
-            raise worker.Limited(f"http_{r.status}", retry, seconds, http=r.status)
+            stop = worker.Limited(f"http_{r.status}", retry, seconds, http=r.status)
+            if r.status == 429 and retry in ("absent", "seconds", "date"):
+                try:
+                    if simple_rate_response(r):
+                        # The server alone owns the wait, attempt cap and next assignment.
+                        stop.fields["retryEligible"] = True
+                except (
+                    AttributeError,
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    http.client.HTTPException,
+                    zlib.error,
+                ):
+                    # A broken hint/body must not downgrade an observed HTTP stop.
+                    pass
+            raise stop
         if 300 <= r.status < 400:
             locations = r.headers.get_all("Location", [])
             routes = locations + r.headers.get_all("Refresh", [])
