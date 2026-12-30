@@ -1201,3 +1201,225 @@ def test_author_evidence_does_not_clear_ambiguous_status(ctx, reason, extra):
     (row,) = ctx.calls[-1][-1]["results"]
     assert row["status"] == "uncertain" and row["stopReason"] == "redirect_other"
     assert row["getAttempts"] == 1 and "itemReason" not in row
+
+
+def cross_case(
+    ctx,
+    loc,
+    *,
+    fields=(),
+    body=b"",
+    reason="Found",
+    status=302,
+    frame=True,
+    slot=6,
+    proof=False,
+    profile=False,
+    prefix=None,
+    delay=0,
+    offset=0,
+):
+    job = proven(ctx, slot)
+    if not proof:
+        job.pop("authorProof")
+    if profile:
+        job = JOBS["jobs"][0]
+    ctx.t += offset
+    paths = [] if loc is None else ["Location: " + loc]
+    reply = rate_reply([*paths, *fields], body, status=status, reason=reason, frame=frame)
+    reply.read = lambda *args: pytest.fail("redirect must remain unread")
+    jobs = [job, dict(JOBS["jobs"][0], id="after", user="another")]
+    before = []
+    if prefix:
+        other = dict(job, id="first", code="Another05")
+        jobs.insert(0, other)
+        if prefix == "isolated":
+            other["authorProof"] = dict(profileAt=ctx.t - 100, otherAt=ctx.t - 1000)
+            before = [rate_reply(["Location: /@sample05"], status=302, reason="Found")]
+        elif prefix == "pre":
+            ctx.connect_errors = [TimeoutError()]
+        else:
+            before = [
+                list(PAGES.values())[1]
+                .replace("Example05", "Another05")
+                .replace(str(JOBS["jobs"][1]["at"] // 1000), str(other["at"] // 1000))
+                .encode()
+            ]
+    ctx.responses = [
+        dict(READY, jobs=jobs, until=ctx.t + 60_000),
+        *before,
+        reply,
+        dict(state="accepted"),
+    ]
+    ctx.read_times = [0] * len(before) + [delay]
+    assert recent.main() == 0 and not ctx.responses
+    assert [c[0] for c in ctx.calls] == ["POST", *(["GET"] * (1 + len(before))), "POST"]
+    for call, issued in zip(ctx.calls[1:-1], jobs[1:] if prefix == "pre" else jobs, strict=False):
+        assert call[2] == recent.url(issued["user"], issued.get("code")).removeprefix(recent.ORIGIN)
+    rows = ctx.calls[-1][-1]["results"]
+    row = rows[-1]
+    assert len(rows) == 1 + int(bool(prefix))
+    assert row["status"] in ("uncertain", "limited") and row["getAttempts"] == len(before) + 1
+    assert not {"views", "posts", "itemReason", "retryEligible", "authorProof"} & row.keys()
+    assert all("crossCheck" not in x for x in rows[:-1])
+    assert all(
+        s not in json.dumps(ctx.calls) for s in ("sensitive", "utm_source", "Location", "profileAt")
+    )
+    return row
+
+
+@pytest.mark.parametrize("slot", [6, 12, 24, 36])
+@pytest.mark.parametrize(
+    "dest,proof,kind",
+    [
+        ("/@sample05", False, "other_target"),
+        ("https://www.threads.com/@sample05/", False, "other_target"),
+        ("/@sample05#profile", False, "other_route"),
+        ("/@sample05/?utm_source=threads", True, "other_route"),
+        (
+            "https://www.threads.com/@sample05?utm_source=instagram&utm_medium=share#top",
+            True,
+            "other_route",
+        ),
+        ("/@sample05?utm_source=threads&utm_medium=social", False, "other_route"),
+    ],
+)
+def test_cross_check_is_hint_only(ctx, slot, dest, proof, kind, capsys):
+    row = cross_case(
+        ctx, dest, slot=slot, proof=proof, fields=["Content-Type: text/html; charset=utf-8"]
+    )
+    assert row["crossCheck"] is True and row["redirectKind"] == kind
+    assert row["status"] == "uncertain" and row["stopReason"] == "redirect_other"
+    assert row["retryAfter"] == "absent" and row["httpStatus"] == 302
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "dest",
+    [
+        None,
+        "/",
+        "/@another",
+        "/@sample05/post/Another05",
+        "/@sample05/post/Example05",
+        "/@sample05?next=/@sample05",
+        "/@sample05?utm_source=threads&next=/login",
+        "/@sample05?utm_source=threads&utm_source=threads",
+        "/@sample05?utm_source=threads&state=sensitive",
+        "/@sample05?utm_source=%74hreads",
+        "/@sample05?utm_source=threads%23top",
+        "/@sample05?utm_source=login",
+        "/@sample05#top#top",
+        "/@sample05#verify",
+        "/@sample05#sensitive",
+        "/@sample05#",
+        "/@sample05?",
+        "/@sample05?xmt=sensitive",
+        "/@@sample05",
+        "/%40sample05",
+        "/@Sample05",
+        "/@sample05//",
+        "http://www.threads.com/@sample05",
+        "https://www.threads.net/@sample05",
+        "https://threads.com/@sample05",
+        "//www.threads.com/@sample05",
+        "https://www.threads.com:443/@sample05",
+        "https://www.threads.com@external.invalid/@sample05",
+        "https://www.threads.com.invalid/@sample05",
+        "https://www.threads.com/other/../@sample05",
+        "/@sample05?utm_source=instagram&utm_medium=share#login",
+        "/@sample05?redirect_uri=sensitive",
+    ],
+)
+def test_cross_check_rejects_ambiguous_destinations(ctx, dest):
+    assert "crossCheck" not in cross_case(ctx, dest)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Set-Cookie: sensitive",
+        "WWW-Authenticate: sensitive",
+        "Proxy-Authenticate: sensitive",
+        "Location: /@sample05",
+        "Location: /login",
+        "Trailer: Retry-After",
+        "Transfer-Encoding: chunked",
+        "Refresh: 0;url=/login",
+        "Retry-After: 0",
+        "Retry-After: invalid",
+        "Content-Length: 0",
+        "X-Captcha: 1",
+        "X-Redirect: sensitive",
+        "X-Step: checkpoint",
+        "X-Whatever: sensitive",
+        "Server: authentication-required",
+        "Server: access_denied",
+        "Server: blocked",
+        "Vary: Login",
+        "Cache-Control: rate-limit",
+        "Cache-Control: challenge",
+        "Cache-Control: redirect",
+        "Cache-Control: consent",
+        "Server: verify",
+        "Server: suspended",
+    ],
+)
+def test_cross_check_rejects_ambiguous_headers(ctx, extra):
+    assert "crossCheck" not in cross_case(ctx, "/@sample05?utm_source=threads", fields=[extra])
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(status=301),
+        dict(status=303),
+        dict(status=307),
+        dict(status=308),
+        dict(status=401),
+        dict(status=403),
+        dict(status=429),
+        dict(reason="Login required"),
+        dict(frame=False),
+        dict(body=b"challenge_required"),
+        dict(profile=True),
+        dict(prefix="isolated"),
+        dict(offset=recent.SLOT_GRACE, delay=1),
+    ],
+)
+def test_cross_check_excludes_other_states(ctx, options):
+    assert "crossCheck" not in cross_case(ctx, "/@sample05#top", **options)
+
+
+@pytest.mark.parametrize("prefix", ["pre", "ok"])
+def test_cross_check_keeps_position_separate_from_attempts(ctx, prefix):
+    row = cross_case(ctx, "/@sample05", prefix=prefix)
+    assert ("crossCheck" in row) == (prefix == "ok")
+    assert row["getAttempts"] == (1 if prefix == "pre" else 2)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Date: invalid",
+        "Expires: invalid",
+        "Vary: *",
+        "X-Frame-Options: redirect",
+        "Content-Type: text/html; next=sensitive",
+        "Cache-Control: private, locked",
+    ],
+)
+def test_unknown_review_metadata(ctx, extra):
+    assert "crossCheck" not in cross_case(ctx, "/@sample05", fields=[extra])
+
+
+def test_passive_headers_are_never_forwarded(ctx):
+    fields = [
+        "Date: " + formatdate(START // 1000, usegmt=True),
+        "Cache-Control: private, no-cache, no-store, must-revalidate",
+        "Strict-Transport-Security: max-age=3600; includeSubDomains; preload",
+        "X-Frame-Options: DENY",
+        "Content-Type: text/html; charset=UTF-8",
+    ]
+    row = cross_case(ctx, "/@sample05", fields=fields)
+    assert row["crossCheck"] is True and "private" not in json.dumps(row)

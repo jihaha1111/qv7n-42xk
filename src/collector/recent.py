@@ -256,8 +256,10 @@ def simple_rate_response(response):
 class AuthorProfileRedirect(worker.OtherRedirect):
     """Uncertain unless the scheduler also attests to independent recent access."""
 
-    def __init__(self):
-        super().__init__(http=302, kind="other_target")
+    def __init__(self, *, exact=True, review=False):
+        super().__init__(http=302, kind="other_target" if exact else "other_route")
+        self.exact = exact
+        self.review = review
 
 
 def exact_author_profile(link, locations, headers):
@@ -282,6 +284,50 @@ def exact_author_profile(link, locations, headers):
     profile = url(owner)
     path = profile.removeprefix(ORIGIN)
     return locations[0] in (profile, profile + "/", path, path + "/")
+
+
+def reviewable_profile(link, locations, headers):
+    """An optional hint for an independent check. Never follow or return the URL."""
+    if len(locations) != 1 or not isinstance(locations[0], str) or len(locations[0]) > 256:
+        return False
+    # Do not inspect a redirect document or assume an unframed response is empty.
+    if headers.get_all("Content-Length") != ["0"]:
+        return False
+    cache = r"(?:no-cache|no-store|private|must-revalidate|max-age=[0-9]+|s-maxage=[0-9]+)"
+    allowed = {
+        "content-length": "0",
+        "cache-control": rf"{cache}(?:, *{cache})*",
+        "pragma": "no-cache",
+        "content-type": r"text/(?:html|plain)(?:; *charset=utf-8)?",
+        "connection": r"close|keep-alive",
+        "vary": r"accept-encoding",
+        "strict-transport-security": r"max-age=[0-9]+(?:; *includesubdomains)?(?:; *preload)?",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "deny|sameorigin",
+        "referrer-policy": "no-referrer|same-origin|strict-origin-when-cross-origin",
+    }
+    names = [k.lower() for k in headers.keys()]
+    if len(names) != len(set(names)):
+        return False
+    for key, value in headers.items():
+        key = key.lower()
+        if key == "location":
+            continue
+        if key in ("date", "expires"):
+            try:
+                http_second(value)
+            except (ValueError, TypeError, OverflowError, OSError):
+                return False
+            continue
+        if key not in allowed or not re.fullmatch(allowed[key], value, re.ASCII | re.I):
+            return False
+    # Exact origin and owner, literal path, no opaque values or URL normalization.
+    match = re.fullmatch(
+        r"([^?#]+)(?:\?utm_source=(?:threads|instagram)(?:&utm_medium=(?:social|share))?)?"
+        r"(?:#(?:top|profile))?",
+        locations[0],
+    )
+    return bool(match and exact_author_profile(link, [match[1]], headers))
 
 
 def recent_access(proof, claimed, observed):
@@ -355,12 +401,15 @@ def fetch(link, until, *, on_attempt=None):
             if r.headers.get_all("WWW-Authenticate") or r.headers.get_all("Proxy-Authenticate"):
                 raise worker.Limited("redirect_auth", retry, seconds, http=r.status)
             if retry == "absent":
-                if (
-                    r.status == 302
-                    and getattr(r, "reason", "").lower() in ("", "found", "moved temporarily")
-                    and exact_author_profile(link, locations, r.headers)
+                if r.status == 302 and getattr(r, "reason", "").lower() in (
+                    "",
+                    "found",
+                    "moved temporarily",
                 ):
-                    raise AuthorProfileRedirect
+                    exact = exact_author_profile(link, locations, r.headers)
+                    review = reviewable_profile(link, locations, r.headers)
+                    if exact or review:
+                        raise AuthorProfileRedirect(exact=exact, review=review)
                 raise worker.OtherRedirect(http=r.status, kind=redirect_kind(locations, link))
         if retry != "absent":
             raise worker.Limited("retry_header", retry, seconds, http=r.status)
@@ -432,9 +481,10 @@ def exchange(send, read):
 
     attempts = 0
     isolated = False
+    candidate = None
 
     def reader(link, job):
-        nonlocal isolated
+        nonlocal isolated, candidate
         prior = attempts
 
         def check_slot():
@@ -456,18 +506,21 @@ def exchange(send, read):
         check_slot()
         try:
             return read(link, until, on_attempt=count_get)
-        except AuthorProfileRedirect:
+        except AuthorProfileRedirect as redirect:
             observed = checked_now(until)
             if (
                 job["kind"] == "views"
                 and not isolated
                 and attempts == prior + 1
                 and 0 <= observed - job["at"] - job["slot"] * 3_600_000 <= SLOT_GRACE
-                and recent_access(job.get("authorProof"), claimed, observed)
             ):
-                # Repeated redirects are not independent single-post failures.
-                isolated = True
-                raise worker.PostRedirect(observed) from None
+                proof = recent_access(job.get("authorProof"), claimed, observed)
+                if redirect.exact and proof:
+                    # The existing individual hold requires a bare profile and both proofs.
+                    isolated = True
+                    raise worker.PostRedirect(observed) from None
+                if redirect.review and ("authorProof" not in job or proof):
+                    candidate = job
             raise
 
     result = worker.run(
@@ -478,7 +531,25 @@ def exchange(send, read):
     )
     rows = result["results"]
     if rows and rows[-1]["status"] in ("limited", "uncertain"):
-        rows[-1]["getAttempts"] = attempts
+        stop = rows[-1]
+        stop["getAttempts"] = attempts
+        if (
+            candidate is not None
+            and candidate is reply["jobs"][len(rows) - 1]
+            and all(stop.get(k) == candidate[k] for k in ("id", "user", "at", "code"))
+            and stop["status"] == "uncertain"
+            and stop.get("stopReason") == "redirect_other"
+            and stop.get("httpStatus") == 302
+            and stop.get("retryAfter") == "absent"
+            and stop.get("redirectKind") in ("other_target", "other_route")
+            and claimed <= stop["observedAt"] < min(until, END)
+            and 0
+            <= stop["observedAt"] - candidate["at"] - candidate["slot"] * 3_600_000
+            <= SLOT_GRACE
+            and attempts == len(rows)
+            and all(r["status"] in ("ok", "missing") for r in rows[:-1])
+        ):
+            stop["crossCheck"] = True
     remaining(until)
     ack = send(dict(op="receive", batch=batch, **meta, **result), until)
     check(ack.get("state") == "accepted")
